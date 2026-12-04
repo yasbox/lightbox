@@ -1,0 +1,8 @@
+node_modules
+dist
+*.local
+test-assets
+e2e-out
+tests/tmp
+.wrangler
+readme-photos
