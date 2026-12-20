@@ -7,8 +7,9 @@ import { isEdited } from '../model/edit';
 import type { EditPreset } from '../model/presets';
 import type { ExportPreset, ExportOptions } from '../model/exportOptions';
 import type { HistoryRecord, Photo, Session } from '../model/types';
+import type { RedactKind } from '../model/redact';
 
-export type ViewMode = 'grid' | 'squareGrid' | 'detail' | 'edit' | 'crop';
+export type ViewMode = 'grid' | 'squareGrid' | 'detail' | 'edit' | 'crop' | 'redact';
 export type RightPanel = 'edit' | 'presets' | 'versions' | 'info';
 export type SortKey = 'takenAt' | 'name' | 'order';
 export type FilterKey = 'all' | 'pick' | 'notRejected' | 'unedited';
@@ -99,6 +100,8 @@ export interface AppState {
   wbPicker: boolean;
   /** 水平ツールを使っている */
   straighten: boolean;
+  /** モザイクのブラシ：効果、消しゴム、大きさ（直径。元画像の長辺に対する割合） */
+  redactBrush: { kind: RedactKind; erase: boolean; size: number };
   autoSync: boolean;
   clipboard: { edit: EditSettings; items: ItemId[] } | null;
   /** 直前に編集していた写真（「前の写真の設定をペースト」用） */
@@ -157,6 +160,7 @@ export const useStore = create<AppState>(() => ({
   cropGuideAlways: false,
   wbPicker: false,
   straighten: false,
+  redactBrush: { kind: 'mosaic', erase: false, size: 0.05 },
   autoSync: false,
   clipboard: null,
   previousId: null,

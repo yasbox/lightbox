@@ -12,6 +12,8 @@ export interface ThumbRecord {
   rendered?: Blob;
   /** rendered を作ったときの補正内容のハッシュ */
   renderedHash?: string;
+  /** RAW のとき：同じ大きさのカメラの色のデータ（2.2 乗の値の JPEG。補正したサムネイルを RAW の入口で描くため） */
+  rawCam?: Blob;
 }
 
 export interface SettingRecord {

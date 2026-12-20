@@ -7,7 +7,10 @@ import type { ViewSpec } from '../engine/view';
 import { toEngineParams, type EditSettings, type GeometrySettings } from '../model/edit';
 import { FORMAT_MIME, SHARPEN_AMOUNT, targetSize, type ExportOptions } from '../model/exportOptions';
 import type { ExifSummary } from '../model/types';
+import type { RawImage } from '../engine/rawColor';
+import type { RedactRect } from '../engine/redactMask';
 import { decodeImage, extOf } from './decode';
+import { resizeRaw } from './raw';
 import { createWorkerClient } from './workerClient';
 
 export interface ExportResult {
@@ -94,11 +97,11 @@ function orientedRectToSource(g: GeometrySettings, W0: number, H0: number, x0: n
   return { sx: Math.min(...xs), sy: Math.min(...ys), sw: Math.max(...xs) - Math.min(...xs), sh: Math.max(...ys) - Math.min(...ys) };
 }
 
-function renderAll(r: Renderer, edit: EditSettings, geom: GeometrySettings, spec: ViewSpec, sharpen: number, srcScale: number): ImageData {
+function renderAll(r: Renderer, edit: EditSettings, geom: GeometrySettings, spec: ViewSpec, sharpen: number, srcScale: number, redactRect?: RedactRect): ImageData {
   const params = toEngineParams(edit);
   const v = r.view(geom, spec);
   if (v.outW * v.outH <= TILE_THRESHOLD && Math.max(v.outW, v.outH) <= MAX_SINGLE_SIDE) {
-    if (!r.render(params, geom, spec, { flipY: true, sharpen, srcScale })) checkGpu(r);
+    if (!r.render(params, geom, spec, { flipY: true, sharpen, srcScale, redact: edit.redact, redactRect })) checkGpu(r);
     const img = r.readPixels();
     checkGpu(r);
     return img;
@@ -115,7 +118,7 @@ function renderAll(r: Renderer, edit: EditSettings, geom: GeometrySettings, spec
       const x1 = Math.min(W, tx + TILE + MARGIN);
       const y1 = Math.min(H, ty + TILE + MARGIN);
       const win = { x0: x0 / W, y0: y0 / H, x1: x1 / W, y1: y1 / H };
-      if (!r.render(params, geom, { ...spec, win }, { flipY: true, sharpen, srcScale })) checkGpu(r);
+      if (!r.render(params, geom, { ...spec, win }, { flipY: true, sharpen, srcScale, redact: edit.redact, redactRect })) checkGpu(r);
       const tile = r.readPixels();
       checkGpu(r);
       const ix = tx - x0;
@@ -169,8 +172,9 @@ export async function exportPhoto(
   const r = getRenderer();
   try {
     const g = edit.geometry;
-    const W0 = d.width;
-    const H0 = d.height;
+    // RAW はカメラの色の 16bit のデータ（全画素）を使う。bitmap は空気の色の推定用の小さな画像
+    const W0 = d.raw ? d.raw.width : d.width;
+    const H0 = d.raw ? d.raw.height : d.height;
     const W1 = g.rotate90 % 2 ? H0 : W0;
     const H1 = g.rotate90 % 2 ? W0 : H0;
     const cx0 = Math.round(g.crop.x * W1);
@@ -181,25 +185,36 @@ export async function exportPhoto(
     const s = target.w / cw;
 
     let source: TexImageSource & { width: number; height: number } = d.bitmap;
+    let rawSource: RawImage | undefined = d.raw;
     let geom: GeometrySettings = g;
+    // 元画像のうち、描く画像が受け持つ範囲（切り抜き範囲だけを取り出したとき。モザイクの位置を合わせるため）
+    let redactRect: RedactRect | undefined;
     let spec: ViewSpec = { mode: 'crop' };
-    const air = airlight ?? estimateAirlight(d.bitmap, W0, H0);
+    const air = airlight ?? estimateAirlight(d.bitmap, d.bitmap.width, d.bitmap.height);
     if (s < 1 && g.angle === 0) {
       // 回転なし：切り抜き範囲だけを取り出して書き出しサイズへ縮小し、GPU では回転・反転だけを行う
       const rect = orientedRectToSource(g, W0, H0, cx0, cy0, cx0 + cw, cy0 + ch);
-      region = await createImageBitmap(d.bitmap, Math.round(rect.sx), Math.round(rect.sy), Math.round(rect.sw), Math.round(rect.sh), {
-        premultiplyAlpha: 'none',
-      });
       const odd = g.rotate90 % 2 === 1;
-      source = await resizeTo(region, odd ? target.h : target.w, odd ? target.w : target.h);
-      region.close();
-      region = null;
+      const tw = odd ? target.h : target.w;
+      const th = odd ? target.w : target.h;
+      if (d.raw) {
+        rawSource = await resizeRaw(d.raw, Math.round(rect.sx), Math.round(rect.sy), Math.round(rect.sw), Math.round(rect.sh), tw, th, true);
+      } else {
+        region = await createImageBitmap(d.bitmap, Math.round(rect.sx), Math.round(rect.sy), Math.round(rect.sw), Math.round(rect.sh), {
+          premultiplyAlpha: 'none',
+        });
+        source = await resizeTo(region, tw, th);
+        region.close();
+        region = null;
+      }
       geom = { ...g, crop: { x: 0, y: 0, w: 1, h: 1 } };
+      redactRect = { x0: Math.round(rect.sx) / W0, y0: Math.round(rect.sy) / H0, x1: (Math.round(rect.sx) + Math.round(rect.sw)) / W0, y1: (Math.round(rect.sy) + Math.round(rect.sh)) / H0 };
     } else if (s < 1) {
       // 回転あり：画像全体を縮小してから、GPU で回転・切り抜きを行う（書き出しサイズに合うよう倍率を微調整）
       const sw = Math.max(1, Math.round(W0 * s));
       const sh = Math.max(1, Math.round(H0 * s));
-      source = await resizeTo(d.bitmap, sw, sh);
+      if (d.raw) rawSource = await resizeRaw(d.raw, 0, 0, W0, H0, sw, sh, true);
+      else source = await resizeTo(d.bitmap, sw, sh);
       spec = { mode: 'crop', outSize: target };
     } else if (s > 1) {
       spec = { mode: 'crop', outSize: target };
@@ -208,8 +223,9 @@ export async function exportPhoto(
 
     r.tuning = { ...tuning };
     r.airlight = air;
-    r.setSource(source, source.width, source.height);
-    const pixels = renderAll(r, edit, geom, spec, SHARPEN_AMOUNT[o.sharpen] * (s < 1 ? 1 : 0.5), Math.min(1, s));
+    if (rawSource) r.setRawSource(rawSource);
+    else r.setSource(source, source.width, source.height);
+    const pixels = renderAll(r, edit, geom, spec, SHARPEN_AMOUNT[o.sharpen] * (s < 1 ? 1 : 0.5), Math.min(1, s), redactRect);
     r.releaseImage();
     if (o.format === 'jpeg') flattenAlpha(pixels, o.background);
     const tRender = performance.now();

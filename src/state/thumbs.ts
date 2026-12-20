@@ -2,6 +2,7 @@
 import { db, type ThumbRecord } from '../db/db';
 import { estimateAirlight } from '../engine/airlight';
 import { Renderer } from '../engine/Renderer';
+import { decodeRawThumb } from '../io/raw';
 import { editHash, isEdited, toEngineParams, type EditSettings } from '../model/edit';
 import { getState, setState } from './store';
 
@@ -60,10 +61,12 @@ async function renderThumb(id: string) {
         renderer = new Renderer(new OffscreenCanvas(1, 1), { preserveDrawingBuffer: true });
       }
       renderer.tuning = getState().tuning;
-      renderer.setSource(bmp, bmp.width, bmp.height);
+      // RAW はカメラの色のデータで描く（ホワイトバランス・露光量を RAW の入口で掛けるため）
+      if (p.raw && rec.rawCam) renderer.setRawSource(await decodeRawThumb(rec.rawCam, p.raw));
+      else renderer.setSource(bmp, bmp.width, bmp.height);
       renderer.airlight = estimateAirlight(bmp, bmp.width, bmp.height);
       const srcScale = p.width && p.height ? Math.max(bmp.width, bmp.height) / Math.max(p.width, p.height) : 1;
-      renderer.render(toEngineParams(p.edit), p.edit.geometry, { mode: 'crop' }, { flipY: true, srcScale });
+      renderer.render(toEngineParams(p.edit), p.edit.geometry, { mode: 'crop' }, { flipY: true, srcScale, redact: p.edit.redact });
       const img = renderer.readPixels();
       bmp.close();
       const c = new OffscreenCanvas(img.width, img.height);

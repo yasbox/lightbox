@@ -8,6 +8,8 @@ import {
   GRAIN_SLIDERS,
   NOISE_SLIDERS,
   SHARPEN_SLIDERS,
+  SOFT_FOCUS_SLIDERS,
+  SOFT_FOCUS_TYPES,
   TUNING_LABELS,
   VIGNETTE_SLIDERS,
   type ParamKey,
@@ -15,6 +17,7 @@ import {
   type Tuning,
 } from '../engine/params';
 import { DEFAULT_EDIT, type EditSettings, type ItemId, type WbMode } from '../model/edit';
+import { asShotTempTint, posToTemp, RAW_TEMP_MAX, RAW_TEMP_MIN, RAW_TINT_MAX, RAW_TINT_MIN, tempToPos, type RawColor } from '../engine/rawColor';
 import { editActive, resetEdits } from '../state/editing';
 import { getState, setState, useStore } from '../state/store';
 import { Histogram } from './Histogram';
@@ -23,7 +26,7 @@ import { applyAutoTone } from './viewer/autoTone';
 import { applyAutoWb } from './viewer/whiteBalance';
 
 type SectionId = 'light' | 'color' | 'effects' | 'detail';
-type SliderKey = Exclude<ParamKey, 'monochrome'>;
+type SliderKey = Exclude<ParamKey, 'monochrome' | 'softFocusType' | 'rawTemp' | 'rawTint'>;
 
 /** この版では作らない機能（ボタンだけ置いて押せなくしておく） */
 const NOT_IN_THIS_VERSION = 'この版では使えません';
@@ -50,6 +53,8 @@ const GROUP_OF: Record<SliderKey, SectionId> = {
   grainAmount: 'effects',
   grainSize: 'effects',
   grainRoughness: 'effects',
+  softFocus: 'effects',
+  softFocusSpread: 'effects',
   sharpenAmount: 'detail',
   sharpenRadius: 'detail',
   sharpenDetail: 'detail',
@@ -72,6 +77,7 @@ function itemOf(k: SliderKey): ItemId {
   if (k === 'temp' || k === 'tint') return 'wb';
   if (k.startsWith('vignette')) return 'vignette';
   if (k.startsWith('grain')) return 'grain';
+  if (k.startsWith('softFocus')) return 'softFocus';
   if (k.startsWith('sharpen')) return 'sharpen';
   if (k.startsWith('noise')) return 'noise';
   if (k.startsWith('blur')) return 'blur';
@@ -87,6 +93,57 @@ function setParam(k: SliderKey, v: number, label: string, txn?: string) {
     label,
     itemOf(k),
     txn,
+  );
+}
+
+/** RAW の色温度（K）・色かぶり補正を変える。撮影時のままから動かしたときは、もう一方は撮影時の値から始める */
+function setRawWb(kind: 'temp' | 'tint', v: number, asShot: { temp: number; tint: number }, txn?: string) {
+  editActive(
+    (e) => {
+      if (e.color.rawTemp === 0) {
+        e.color.rawTemp = asShot.temp;
+        e.color.rawTint = asShot.tint;
+      }
+      if (kind === 'temp') e.color.rawTemp = v;
+      else e.color.rawTint = v;
+      e.color.wbMode = 'custom';
+    },
+    kind === 'temp' ? '色温度' : '色かぶり補正',
+    'wb',
+    txn,
+  );
+}
+
+/** RAW の色温度・色かぶり補正のスライダー（色温度はケルビン。目盛りはミレッドで等間隔） */
+function RawWbSliders({ pid, e, raw }: { pid: string; e: EditSettings; raw: RawColor }) {
+  const asShot = asShotTempTint(raw);
+  const temp = e.color.rawTemp || asShot.temp;
+  const tint = e.color.rawTemp ? e.color.rawTint : asShot.tint;
+  const onlyActive = (fn: () => void) => getState().activeId === pid && fn();
+  return (
+    <>
+      <Slider
+        key={`${pid}:rawTemp`}
+        spec={{
+          label: '色温度',
+          min: RAW_TEMP_MIN,
+          max: RAW_TEMP_MAX,
+          step: 50,
+          decimals: 0,
+          track: 'temp',
+          defaultValue: asShot.temp,
+          scale: { toPos: tempToPos, fromPos: posToTemp, posMin: 0, posMax: 1000 },
+        }}
+        value={temp}
+        onChange={(v, txn) => onlyActive(() => setRawWb('temp', v, asShot, txn))}
+      />
+      <Slider
+        key={`${pid}:rawTint`}
+        spec={{ label: '色かぶり補正', min: RAW_TINT_MIN, max: RAW_TINT_MAX, step: 1, decimals: 0, track: 'tint', defaultValue: asShot.tint }}
+        value={tint}
+        onChange={(v, txn) => onlyActive(() => setRawWb('tint', v, asShot, txn))}
+      />
+    </>
   );
 }
 
@@ -167,6 +224,7 @@ export function EditPanel() {
     dev: false,
     vignette: false,
     grain: false,
+    softFocus: false,
     sharpen: false,
     blur: false,
   });
@@ -259,6 +317,8 @@ export function EditPanel() {
                           x.color.wbMode = 'asShot';
                           x.color.temp = 0;
                           x.color.tint = 0;
+                          x.color.rawTemp = 0;
+                          x.color.rawTint = 0;
                         },
                         'ホワイトバランス：撮影時の設定',
                         'wb',
@@ -278,8 +338,14 @@ export function EditPanel() {
                   <Pipette size={15} />
                 </button>
               </div>
-              {slider('temp')}
-              {slider('tint')}
+              {active.raw ? (
+                <RawWbSliders pid={pid} e={e} raw={active.raw} />
+              ) : (
+                <>
+                  {slider('temp')}
+                  {slider('tint')}
+                </>
+              )}
               {slider('vibrance', mono, mono ? '白黒では使えません' : undefined)}
               {slider('saturation', mono, mono ? '白黒では使えません' : undefined)}
               <div className="panel-buttons">
@@ -299,6 +365,34 @@ export function EditPanel() {
           {open.effects && (
             <div className="section-body">
               {(['texture', 'clarity', 'dehaze'] as SliderKey[]).map((k) => slider(k))}
+              <div className="slider-group" key="softFocus">
+                <button className="disclosure" title={open.softFocus ? '詳細を閉じる' : '詳細を開く'} onClick={() => toggle('softFocus')}>
+                  <ChevronRight size={12} className={`chev${open.softFocus ? ' is-open' : ''}`} />
+                </button>
+                {sliderOf(SOFT_FOCUS_SLIDERS[0])}
+                {open.softFocus && (
+                  <div className="sub-sliders">
+                    <div className="wb-row">
+                      <span className="wb-label">種類</span>
+                      <select
+                        className="select small"
+                        value={e.effects.softFocusType}
+                        onChange={(ev) => {
+                          const t = Number(ev.target.value);
+                          editActive((x) => void (x.effects.softFocusType = t), `ソフトフォーカス：${SOFT_FOCUS_TYPES[t]}`, 'softFocus');
+                        }}
+                      >
+                        {SOFT_FOCUS_TYPES.map((name, i) => (
+                          <option key={name} value={i}>
+                            {name}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    {SOFT_FOCUS_SLIDERS.slice(1).map((d) => sliderOf(d, false, undefined, SOFT_FOCUS_SLIDERS[0].label))}
+                  </div>
+                )}
+              </div>
               {group('vignette', VIGNETTE_SLIDERS)}
               {group('grain', GRAIN_SLIDERS)}
             </div>

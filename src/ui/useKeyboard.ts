@@ -25,6 +25,8 @@ import {
   setView,
   swapCropAspect,
   toggleCrop,
+  toggleRedact,
+  stepRedactBrush,
   toggleFullscreen,
   toggleZoom,
   zoomStep,
@@ -58,7 +60,7 @@ export function useKeyboard() {
         t.isContentEditable;
       if (typing) return;
       const c = comboOf(e);
-      const inPhotoView = s.view === 'detail' || s.view === 'edit' || s.view === 'crop';
+      const inPhotoView = s.view === 'detail' || s.view === 'edit' || s.view === 'crop' || s.view === 'redact';
       const run = (fn: () => void) => {
         e.preventDefault();
         fn();
@@ -70,6 +72,14 @@ export function useKeyboard() {
         if (c === 'Escape') return run(cancelCrop);
         if (c === 'X') return run(swapCropAspect);
         if (c === 'O') return run(cycleCropGuide);
+      }
+      // モザイク表示のときだけのキー
+      if (s.view === 'redact') {
+        if (c === 'Escape' && s.zoom === 'fit') return run(() => setView('edit'));
+        if (e.key === '[') return run(() => stepRedactBrush(-1));
+        if (e.key === ']') return run(() => stepRedactBrush(1));
+        // Space は押している間だけ表示を動かすのに使う（写真の表示側で扱う）
+        if (c === 'Space') return run(() => {});
       }
       if (c === 'Escape') {
         if (s.fullscreen) return run(toggleFullscreen);
@@ -96,6 +106,8 @@ export function useKeyboard() {
           return run(() => openPanel('edit'));
         case 'C':
           return run(toggleCrop);
+        case 'M':
+          return run(toggleRedact);
         case 'Shift+P':
           return run(() => openPanel('presets'));
         case 'V':
@@ -193,6 +205,10 @@ export function useKeyboard() {
 export const SHORTCUTS: { group: string; keys: string; action: string }[] = [
   { group: '表示', keys: 'G ／ Shift+G ／ D ／ E', action: '写真グリッド ／ 正方形グリッド ／ 詳細 ／ 編集' },
   { group: '表示', keys: 'C', action: '切り抜き表示に入る ／ 確定して戻る' },
+  { group: '表示', keys: 'M', action: 'モザイク（画像の一部をブラシで塗って隠す）に入る ／ 戻る' },
+  { group: 'モザイク', keys: '[ ／ ]', action: 'ブラシを小さく ／ 大きく' },
+  { group: 'モザイク', keys: 'Alt を押しながら塗る', action: '消しゴム' },
+  { group: 'モザイク', keys: 'Space を押しながらドラッグ', action: '拡大中に表示を動かす' },
   { group: '表示', keys: 'Shift+P ／ V ／ I', action: 'プリセット ／ バージョン ／ 情報パネル' },
   { group: '表示', keys: 'Tab', action: 'パネルを隠す ／ 出す' },
   { group: '表示', keys: 'F', action: '写真だけを全画面表示' },

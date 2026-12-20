@@ -106,7 +106,7 @@ export function AboutDialog() {
               </div>
               <div className="info-row">
                 <dt>対応形式</dt>
-                <dd>読み込み：JPEG・PNG・WebP・AVIF・TIFF・GIF・BMP／書き出し：JPEG・PNG・WebP・AVIF</dd>
+                <dd>読み込み：JPEG・PNG・WebP・AVIF・TIFF・GIF・BMP・RAW（CR2・CR3・NEF・ARW・RAF・ORF・RW2・DNG など）／書き出し：JPEG・PNG・WebP・AVIF</dd>
               </div>
             </dl>
             <div className="modal-actions spread">

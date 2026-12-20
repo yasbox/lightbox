@@ -83,7 +83,7 @@ try {
   }
   say(`■ 1200万画素（4000×3000、${(one.length / 1024 / 1024).toFixed(1)}MB）× ${N}枚`);
   const t0 = Date.now();
-  await page.setInputFiles('input[type=file][accept*="heic"]', files);
+  await page.setInputFiles('input[type=file][accept*="tiff"]', files);
   await page.waitForFunction((n) => document.querySelectorAll('.grid-cell').length === n, N);
   say(`  グリッドに並ぶまで ${Date.now() - t0}ms（目標 1秒以内）`);
   await page.waitForFunction((n) => Object.keys(window.__app.getState().thumbs).length === n, N, { timeout: 120000 });
@@ -171,7 +171,7 @@ try {
   const big = Buffer.from(await makeJpeg(6000, 4000), 'base64');
   const bigPath = path.join(dir, 'big24mp.jpg');
   await fs.writeFile(bigPath, big);
-  await page.setInputFiles('input[type=file][accept*="heic"]', [bigPath]);
+  await page.setInputFiles('input[type=file][accept*="tiff"]', [bigPath]);
   await page.waitForFunction(() => Object.keys(window.__app.getState().thumbs).length === 1, null, { timeout: 60000 });
   await page.keyboard.press('Control+Shift+e');
   await page.locator('.export-modal').waitFor();

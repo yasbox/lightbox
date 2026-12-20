@@ -11,6 +11,9 @@ export interface EditParams {
   // カラー
   temp: number; // -100〜+100（JPEG は相対値）
   tint: number;
+  /** RAW のホワイトバランス：色温度 K（0 なら撮影時のまま）と色かぶり補正（−150〜150） */
+  rawTemp: number;
+  rawTint: number;
   vibrance: number;
   saturation: number;
   /** 白黒（0 / 1） */
@@ -27,6 +30,9 @@ export interface EditParams {
   grainAmount: number; // 0〜100
   grainSize: number; // 0〜100
   grainRoughness: number; // 0〜100
+  softFocus: number; // 0〜100
+  softFocusSpread: number; // 0〜100（にじみの広がり。既定 50）
+  softFocusType: number; // 0 レンズ風、1 ディフュージョン、2 オートン
   // ディテール
   sharpenAmount: number; // 0〜150
   sharpenRadius: number; // 0.5〜3.0（元画像の画素）
@@ -49,6 +55,8 @@ export const DEFAULT_PARAMS: EditParams = {
   blacks: 0,
   temp: 0,
   tint: 0,
+  rawTemp: 0,
+  rawTint: 0,
   vibrance: 0,
   saturation: 0,
   monochrome: 0,
@@ -63,6 +71,9 @@ export const DEFAULT_PARAMS: EditParams = {
   grainAmount: 0,
   grainSize: 25,
   grainRoughness: 50,
+  softFocus: 0,
+  softFocusSpread: 50,
+  softFocusType: 0,
   sharpenAmount: 0,
   sharpenRadius: 1,
   sharpenDetail: 25,
@@ -153,6 +164,12 @@ export const VIGNETTE_SLIDERS: SliderDef[] = [
 
 export const GRAIN_SLIDERS: SliderDef[] = [u('grainAmount', '粒子'), u('grainSize', 'サイズ'), u('grainRoughness', '粗さ')];
 
+/** ソフトフォーカス（先頭が常に表示する項目。種類と広がりは「▸」で開く詳細） */
+export const SOFT_FOCUS_SLIDERS: SliderDef[] = [u('softFocus', 'ソフトフォーカス'), u('softFocusSpread', '広がり')];
+
+/** ソフトフォーカスの種類（softFocusType の番号順） */
+export const SOFT_FOCUS_TYPES = ['レンズ風', 'ディフュージョン', 'オートン'] as const;
+
 export const SHARPEN_SLIDERS: SliderDef[] = [
   u('sharpenAmount', 'シャープ', 150),
   { key: 'sharpenRadius', label: '半径', min: 0.5, max: 3, step: 0.1, decimals: 1, defaultValue: 1 },
@@ -171,6 +188,7 @@ export const ALL_SLIDERS: SliderDef[] = [
   ...SECTIONS.flatMap((x) => x.sliders),
   ...VIGNETTE_SLIDERS,
   ...GRAIN_SLIDERS,
+  ...SOFT_FOCUS_SLIDERS,
   ...SHARPEN_SLIDERS,
   ...NOISE_SLIDERS,
   ...BLUR_SLIDERS,
@@ -185,41 +203,24 @@ export interface Tuning {
   gridSize: number; // 局所処理用の縮小画像の長辺 px
   baseRadius: number; // かすみの除去の明暗差の基準となるぼかし半径（縮小画像の長辺に対する割合）
   baseEps: number; // 同上、輪郭を保つ強さ（log2 輝度の分散。小さいほど輪郭を保つ）
-  toneRadius: number; // ハイライト・シャドウの基準（周りの明るさ）のぼかし半径。広いほど、明るい所どうし・暗い所どうしの明暗差が残る
-  toneEps: number; // 同上、輪郭を保つ強さ（シャドウ用）。大きいほど小さな明暗差（雲と空など）をならして、その差を残す
-  hlEps: number; // 同上、ハイライト用。大きいほど明るい所の中の明暗差（模様・雲など）が縮まずに残る
-  hRegionRadius: number; // ハイライトのまとまり（広い範囲でならした明るさ）の半径。まとまりごとに同じ量だけ上げ下げし、その中の明暗差を保つ
-  hRegionEps: number; // 同上、輪郭を保つ強さ（大きいほど広くならす）
-  hRegion: number;
-  hRegionLow: number; // まとまりの明るさで判断するとき、効き始めよりどれだけ下から、なだらかに効かせ始めるか（写真の白を 1 として）
-  hPosRegionLow: number; // プラス側：まとまりの明るさで判断するとき、効き始めよりどれだけ下から効かせ始めるか（大きいほど全体が明るくなる）
-  hPosContrast: number; // プラス側：明るい細部の明暗差を強める量（全体を明るくすることを優先して既定は 0）
-  hGate: number; // 明るい所のそばの暗い画素を動かさない度合い（0 なら一緒に動かして明暗差を保つ、1 なら動かさない） // まとまりごとの上げ下げを使う割合（0 なら画素ごと、1 ならまとまりごと。小さな明るい所は画素ごとの判断で補う）
-  hPixel: number; // ハイライトかどうかを、周りの明るさ（0）と、その点自体の明るさ（1）のどちらで判断するか。大きいほど暗い所の中の小さな明るい所にも効く
-  hContrast: number; // ハイライト ±100 で、効く範囲の中の明暗差を強める量（0 で強めない。2 なら最も効く所で小さな差を 3 倍。大きな差はあまり強めない）
+  hsRadius: number; // ハイライト・シャドウのまとまり（輪郭を保ってならした明るさ）の半径（縮小画像の長辺に対する割合）
+  hsEps: number; // 同上、輪郭を保つ強さ（log2 輝度の分散。大きいほど広くならす）
   clarityRadius: number;
   clarityEps: number;
-  hNegAmt: number; // ハイライト -100 で、写真の白より明るい所を下げる量（知覚的な明るさ。効き始めからなだらかに増やす。明るい順を入れ替えない範囲に収める）
-  hPosStart: number; // ハイライト +：明るいまとまりを持ち上げ始める明るさ（知覚的な明るさ。これより暗い所は動かない）
-  hPosAmt: number; // ハイライト +100 で持ち上げる量（写真の白を 1 とした明るさで）。白に近い所は白を超えないように寄せる
-  hlRefPct: number; // ハイライトの範囲の基準にする「写真の白」：明るい方から何 % の明るさか（暗い写真ではその写真の中の明るい所に効く）
-  sStart: number; // シャドウ：効き始める明るさ（写真の白を 1 として。これより明るい所は、画素ごとの判断では動かない）
-  sRegionLow: number; // シャドウ：まとまりの明るさで判断するとき、効き始めよりどれだけ上から効かせ始めるか（暗いまとまりの明るめの所も一緒に動かす）
-  sFloor: number; // シャドウを動かすとき、明るい所も一緒に動かす割合（0 なら暗い所だけ。大きいほど明るい所との明暗差が縮まない）
-  sContrast: number; // シャドウを動かすとき、暗い所の中の明暗差を強める量（持ち上げた暗い所が平坦に見えないように）
-  sPosAmt: number; // シャドウ +100 で暗いまとまりを明るくする量（段。露光量と同じく明るさの比で上げるので、暗い所の中の明暗の比が保たれ、黒は黒のまま）
-  sNegAmt: number; // シャドウ −100 で暗いまとまりを下げる量（目で見た明るさで同じ量だけ下げ、中の明暗差を保つ。黒の手前で弱めて黒は黒のまま）
-  hNegStart: number; // ハイライト −：下げ始める明るさ（これより暗い所は動かない）
-  hDetail: number; // ハイライト−：明るい部分の中の細かな明暗を残す割合（1 で目で見た明るさの差をそのまま残す。0 は明るさに掛け算で下げる＝細部の差も縮む）
   kC: number; // 明瞭度 +100 の強さ
-  kT: number; // テクスチャ +100 の強さ
-  texSigma: number; // テクスチャのぼかし半径（画像の長辺に対する割合）
+  kT: number; // テクスチャ +100 の、細かな明暗差の強さ
+  kTNeg: number; // テクスチャ −100 の、細かな明暗差の強さ
+  texSigma: number; // テクスチャの細かな明暗差のぼかし半径（画像の長辺に対する割合）
   texEdge: number; // テクスチャで強い輪郭を避けるしきい値（段）
-  contrastK: number;
-  whitesK: number;
-  blacksK: number;
-  kTemp: number; // 色温度 ±100 での R/B の倍率（段）
-  kTint: number;
+  texMRadius: number; // テクスチャの中くらいの明暗差の基準の半径（縮小画像の長辺に対する割合）
+  texMEps: number; // 同上、輪郭を保つ強さ（log2 輝度の分散。大きいほど普通のぼかしに近い）
+  kTM: number; // テクスチャ +100 の、中くらいの明暗差の強さ
+  kTMNeg: number; // テクスチャ −100 の、中くらいの明暗差の強さ
+  texEdgeM: number; // 同上、強い明暗差を避けるしきい値（段）
+  tempScale: number; // 色温度の効きの強さ（測った値に対する倍率。1 で測った値のまま）
+  tintScale: number; // 色かぶり補正の効きの強さ（測った値に対する倍率。1 で測った値のまま）
+  wbU0: number; // 色温度・色かぶり補正：色づきを弱め始める明るさ（知覚的。これより暗い所は同じ倍率、白に近づくほど弱め、白は白のまま）
+  wbQ: number; // 同上、弱め方の形（1 で直線的、小さいほど白の近くまで色づく）
   dzStrength: number; // かすみの除去 +100：霞による黒の浮き（その付近の最も暗い色）を取り除く割合
   dzToe: number; // 同上、暗い部分は元の明るさのこの割合より暗くしない（黒つぶれ防止）
   dzLocal: number; // 同上、大きな範囲の明暗差を強める量
@@ -230,50 +231,33 @@ export interface Tuning {
   dzPatch: number; // 暗チャンネルの最小値フィルタ半径（縮小画像の長辺に対する割合）
   dzRadius: number; // 霞の濃さを滑らかにする半径
   dzEps: number;
-  satKPos: number;
-  vibK: number;
-  vibRange: number; // 自然な彩度がよく効く彩度（OKLab の C）の上限
+  satKPos: number; // 彩度 ＋ の強さ（灰色との差を 1 + 値 × これ 倍にする）
+  vibK: number; // 自然な彩度 ＋ の強さ（測った値に対する倍率。1 で測った値のまま）
+  vibKNeg: number; // 自然な彩度 − の強さ（同上）
 }
 
 export const DEFAULT_TUNING: Tuning = {
   gridSize: 512,
   baseRadius: 0.05,
   baseEps: 0.3,
-  toneRadius: 0.07,
-  toneEps: 0.6,
-  hlEps: 0.3,
-  hRegionRadius: 0.1,
-  hRegionEps: 3,
-  hRegion: 1,
-  hRegionLow: 0.3,
-  hPosRegionLow: 0.6,
-  hPosContrast: 0,
-  hGate: 0,
-  hPixel: 0,
-  hContrast: 3,
+  hsRadius: 0.07,
+  hsEps: 1,
   clarityRadius: 0.015,
   clarityEps: 0.15,
-  hNegAmt: 0.15,
-  hPosStart: 0.7,
-  hPosAmt: 0.25,
-  hlRefPct: 1,
-  sStart: 0.5,
-  sRegionLow: 0.3,
-  sFloor: 0,
-  sContrast: 1,
-  sPosAmt: 2.4,
-  sNegAmt: 0.1,
-  hNegStart: 0.7,
-  hDetail: 1,
   kC: 2.0,
-  kT: 2.0,
-  texSigma: 0.0009,
-  texEdge: 0.3,
-  contrastK: 0.8,
-  whitesK: 0.15,
-  blacksK: 0.15,
-  kTemp: 2.0,
-  kTint: 0.42,
+  kT: 0.92,
+  kTNeg: 1.05,
+  texSigma: 0.0005,
+  texEdge: 0.43,
+  texMRadius: 0.01,
+  texMEps: 1,
+  kTM: 0.6,
+  kTMNeg: 0.53,
+  texEdgeM: 1.08,
+  tempScale: 1,
+  tintScale: 1,
+  wbU0: 0.118,
+  wbQ: 0.81,
   dzStrength: 0.85,
   dzToe: 0.4,
   dzLocal: 0.8,
@@ -284,50 +268,33 @@ export const DEFAULT_TUNING: Tuning = {
   dzPatch: 0.012,
   dzRadius: 0.03,
   dzEps: 0.001,
-  satKPos: 1.2,
-  vibK: 1.45,
-  vibRange: 0.25,
+  satKPos: 0.94,
+  vibK: 1,
+  vibKNeg: 1,
 };
 
 export const TUNING_LABELS: Record<keyof Tuning, string> = {
   gridSize: '局所処理の縮小サイズ(px)',
   baseRadius: 'かすみ 明暗差の基準の半径',
   baseEps: 'かすみ 明暗差の輪郭の保持',
-  toneRadius: 'HL/SH 周りの明るさの半径',
-  toneEps: 'SH 周りの明るさの輪郭の保持',
-  hlEps: 'HL 周りの明るさの輪郭の保持',
-  hRegionRadius: 'HL まとまりの半径',
-  hRegionEps: 'HL まとまりの輪郭の保持',
-  hRegion: 'HL まとまりごとに動かす割合',
-  hRegionLow: 'HL まとまりの効き始めの下げ幅',
-  hPosRegionLow: 'ハイライト+ まとまりの効き始めの下げ幅',
-  hPosContrast: 'ハイライト+ 明暗差の強調',
-  hGate: 'HL そばの暗い所を動かさない度合い',
-  hPixel: 'ハイライト その点の明るさで判断',
-  hContrast: 'ハイライト 明暗差の強調',
+  hsRadius: 'HL/SH まとまりの半径',
+  hsEps: 'HL/SH まとまりの輪郭の保持',
   clarityRadius: '明瞭度の半径',
   clarityEps: '明瞭度 輪郭の保持',
-  hNegAmt: 'ハイライト− 最大の下げ幅',
-  hPosStart: 'ハイライト+ 効き始め',
-  hPosAmt: 'ハイライト+ 持ち上げ量',
-  hlRefPct: 'ハイライト 写真の白（上位%）',
-  sStart: 'シャドウ 効き始め',
-  sRegionLow: 'シャドウ まとまりの効き始めの上げ幅',
-  sFloor: 'シャドウ 明るい所も動かす割合',
-  sContrast: 'シャドウ 明暗差の強調',
-  sPosAmt: 'シャドウ+ 強さ(段)',
-  sNegAmt: 'シャドウ− 下げ量',
-  hNegStart: 'ハイライト− 効き始め',
-  hDetail: 'ハイライト− 細部の保持',
   kC: '明瞭度 強さ',
-  kT: 'テクスチャ 強さ',
-  texSigma: 'テクスチャ 半径',
+  kT: 'テクスチャ+ 細かな明暗の強さ',
+  kTNeg: 'テクスチャ− 細かな明暗の強さ',
+  texSigma: 'テクスチャ 細かな明暗の半径',
   texEdge: 'テクスチャ 輪郭しきい値',
-  contrastK: 'コントラスト 強さ',
-  whitesK: '白レベル 強さ',
-  blacksK: '黒レベル 強さ',
-  kTemp: '色温度 強さ(段)',
-  kTint: '色かぶり 強さ(段)',
+  texMRadius: 'テクスチャ 中くらいの明暗の半径',
+  texMEps: 'テクスチャ 中くらいの明暗の輪郭の保持',
+  kTM: 'テクスチャ+ 中くらいの明暗の強さ',
+  kTMNeg: 'テクスチャ− 中くらいの明暗の強さ',
+  texEdgeM: 'テクスチャ 中くらいの明暗のしきい値',
+  tempScale: '色温度 強さ(倍)',
+  tintScale: '色かぶり 強さ(倍)',
+  wbU0: '色温度 色づきを弱め始める明るさ',
+  wbQ: '色温度 弱め方の形',
   dzStrength: 'かすみ除去+ 黒の引き下げ',
   dzToe: 'かすみ除去+ 暗部の保護',
   dzLocal: 'かすみ除去+ 明暗差',
@@ -339,6 +306,6 @@ export const TUNING_LABELS: Record<keyof Tuning, string> = {
   dzRadius: 'かすみ 平滑化半径',
   dzEps: 'かすみ 輪郭の保持',
   satKPos: '彩度+ 強さ',
-  vibK: '自然な彩度 強さ',
-  vibRange: '自然な彩度 対象範囲',
+  vibK: '自然な彩度+ 強さ(倍)',
+  vibKNeg: '自然な彩度− 強さ(倍)',
 };

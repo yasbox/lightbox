@@ -18,7 +18,8 @@ import { applyTemplate, outputFileName } from './fileName';
 import { aspectRatioOf, constrainCrop, cropInside, fitCrop, maxCenteredCrop, rotatedBBox } from './geometry';
 import { computeView } from '../engine/view';
 import { computeAutoTone } from '../engine/autoTone';
-import { DEFAULT_PARAMS } from '../engine/params';
+import { DEFAULT_PARAMS, DEFAULT_TUNING } from '../engine/params';
+import { neutralizeWb, wbApply, wbLog, type Vec3 } from '../engine/Renderer';
 
 describe('切り抜きの計算', () => {
   it('角度 0 なら元画像の比率で全体', () => {
@@ -165,22 +166,21 @@ describe('自動補正', () => {
     }
     return { data };
   };
-  const ONE: [number, number, number] = [1, 1, 1];
 
   it('暗い写真は明るく、明るい写真は暗くする', () => {
-    expect(computeAutoTone(img((i) => 20 + (i % 40)), ONE).exposure).toBeGreaterThan(0.5);
-    expect(computeAutoTone(img((i) => 200 + (i % 50)), ONE).exposure).toBeLessThan(0);
+    expect(computeAutoTone(img((i) => 20 + (i % 40))).exposure).toBeGreaterThan(0.5);
+    expect(computeAutoTone(img((i) => 200 + (i % 50))).exposure).toBeLessThan(0);
   });
 
   it('明るさのばらつきが小さい写真はコントラストを上げ、白・黒の端を広げる', () => {
-    const r = computeAutoTone(img((i) => 100 + (i % 30)), ONE);
+    const r = computeAutoTone(img((i) => 100 + (i % 30)));
     expect(r.contrast).toBeGreaterThan(10);
     expect(r.whites).toBeGreaterThan(0);
     expect(r.blacks).toBeLessThan(0);
   });
 
   it('値は各スライダーの範囲に収まる', () => {
-    const r = computeAutoTone(img((i) => (i % 2 ? 0 : 255)), ONE);
+    const r = computeAutoTone(img((i) => (i % 2 ? 0 : 255)));
     for (const k of ['contrast', 'highlights', 'shadows', 'whites', 'blacks', 'vibrance'] as const) {
       expect(Math.abs(r[k])).toBeLessThanOrEqual(100);
     }
@@ -343,26 +343,224 @@ describe('ぼかし（後から追加）', () => {
   });
 });
 
+describe('ソフトフォーカス（後から追加）', () => {
+  it('ソフトフォーカスを足す前に保存した補正内容は既定値で補い、要更新にならない', () => {
+    const e = defaultEdit();
+    e.effects.clarity = 20;
+    const old = JSON.parse(JSON.stringify(e));
+    delete old.effects.softFocus;
+    delete old.effects.softFocusSpread;
+    delete old.effects.softFocusType;
+    const loaded = normalizeEdit(old);
+    expect(loaded.effects).toMatchObject({ softFocus: 0, softFocusSpread: 50, softFocusType: 0 });
+    expect(editHash(loaded)).toBe(editHash(e));
+    loaded.effects.softFocus = 30;
+    expect(editHash(loaded)).not.toBe(editHash(e));
+  });
+
+  it('コピー・同期の項目になり、範囲外の値・知らない種類は直す', () => {
+    const src = defaultEdit();
+    src.effects.softFocus = 40;
+    src.effects.softFocusSpread = 70;
+    src.effects.softFocusType = 2;
+    expect(changedItems(src)).toEqual(['softFocus']);
+    expect(applyItems(src, defaultEdit(), ['softFocus'], { w: 3000, h: 2000 }).effects).toMatchObject({ softFocus: 40, softFocusSpread: 70, softFocusType: 2 });
+    expect(applyItems(src, defaultEdit(), ['clarity'], { w: 3000, h: 2000 }).effects.softFocus).toBe(0);
+    expect(toEngineParams(src)).toMatchObject({ softFocus: 40, softFocusSpread: 70, softFocusType: 2 });
+    expect(normalizeEdit({ effects: { softFocus: 150, softFocusSpread: -3 } }).effects).toMatchObject({ softFocus: 100, softFocusSpread: 0 });
+    expect(normalizeEdit({ effects: { softFocusType: 5 } }).effects.softFocusType).toBe(0);
+    expect(normalizeEdit({ effects: { softFocusType: 1.5 } }).effects.softFocusType).toBe(0);
+  });
+
+  it('ソフトフォーカスが増える前に保存したコピーの選択には、ソフトフォーカスを加える', () => {
+    const items = DEFAULT_COPY_ITEMS.filter((i) => i !== 'softFocus');
+    expect(restoreItemSelection({ items, known: items }, [])).toEqual(DEFAULT_COPY_ITEMS);
+  });
+});
+
+describe('モザイク（後から追加）', () => {
+  it('モザイクを足す前に保存した補正内容は空のモザイクで補い、要更新にならない。塗ると補正済み・要更新になる', async () => {
+    const { withoutTone } = await import('./edit');
+    const e = defaultEdit();
+    e.light.exposure = 0.3;
+    const old = JSON.parse(JSON.stringify(e));
+    delete old.redact;
+    const loaded = normalizeEdit(old);
+    expect(loaded.redact.strokes).toEqual([]);
+    expect(editHash(loaded)).toBe(editHash(e));
+    const blank = defaultEdit();
+    expect(isEdited(blank)).toBe(false);
+    blank.redact.strokes.push({ kind: 'mosaic', erase: false, size: 0.05, points: [0.5, 0.5] });
+    expect(isEdited(blank)).toBe(true);
+    expect(editHash(blank)).not.toBe(editHash(defaultEdit()));
+    // 「補正前」の表示でもモザイクは残す（隠したものが比較で見えないように）
+    expect(withoutTone(blank).redact.strokes.length).toBe(1);
+  });
+
+  it('範囲外の値・形の合わない筆は直し、コピー・同期では写らない', () => {
+    const n = normalizeEdit({ redact: { mosaicSize: 99, blurAmount: -3, fillColor: 'red', strokes: [{ kind: 'fill', points: [0.1, 0.2, 0.3] }, { kind: 'x', points: [0, 0] }, { kind: 'blur', size: 9, points: [0.2, 0.3] }] } });
+    expect(n.redact.mosaicSize).toBe(10);
+    expect(n.redact.blurAmount).toBe(0);
+    expect(n.redact.fillColor).toBe('#000000');
+    expect(n.redact.strokes).toEqual([{ kind: 'blur', erase: false, size: 1, points: [0.2, 0.3] }]);
+    const src = defaultEdit();
+    src.redact.strokes.push({ kind: 'mosaic', erase: false, size: 0.05, points: [0.5, 0.5] });
+    src.light.exposure = 1;
+    const dst = applyItems(src, defaultEdit(), DEFAULT_COPY_ITEMS, { w: 3000, h: 2000 });
+    expect(dst.light.exposure).toBe(1);
+    expect(dst.redact.strokes).toEqual([]);
+  });
+});
+
+describe('RAW の初めの見た目', () => {
+  it('トーンカーブ：黒は黒、白は白、なめらかに単調に明るくなり、中間はカメラの仕上げに近い。逆もそろう', async () => {
+    const { rawTone, rawToneInv } = await import('../engine/rawLook');
+    expect(rawTone(0)).toBe(0);
+    expect(rawTone(1)).toBe(1);
+    expect(rawTone(3)).toBe(1);
+    let prev = 0;
+    for (let x = 0.001; x <= 1; x *= 1.5) {
+      expect(rawTone(x)).toBeGreaterThanOrEqual(prev);
+      prev = rawTone(x);
+      expect(rawToneInv(rawTone(x))).toBeCloseTo(x, 3);
+    }
+    // リニア 0.25 → 知覚的に約 0.44
+    expect(Math.pow(rawTone(0.25), 1 / 2.2)).toBeCloseTo(0.44, 1);
+  });
+
+  it('色温度・色かぶり補正 ⇔ 色度は往復でそろい、カメラの昼光の倍率は約 6500 K', async () => {
+    const { tempTintToXy, xyToTempTint, mulForTempTint, tempTintForMul, asShotTempTint, rawWbRel } = await import('../engine/rawColor');
+    for (const [t, m] of [[2500, 0], [3200, 20], [5000, -30], [6500, 0], [9000, 50], [20000, -10]]) {
+      const [x, y] = tempTintToXy(t, m);
+      const r = xyToTempTint(x, y);
+      expect(r.temp / t).toBeCloseTo(1, 2);
+      expect(r.tint).toBeCloseTo(m, 0);
+    }
+    // 6500 K（色かぶり補正 0）は黒体の白（x 0.3135, y 0.3236。D65 の昼光はそれより少し緑寄り）
+    const [x65, y65] = tempTintToXy(6500, 0);
+    expect(x65).toBeCloseTo(0.3135, 3);
+    expect(y65).toBeCloseTo(0.3236, 3);
+    // EOS 6D の LibRaw の行列：昼光の倍率（pre_mul）は赤 2.22・青 1.42（緑を 1）
+    const rc = {
+      asShot: [1759 / 1024, 1, 2231 / 1024] as [number, number, number],
+      camXyz: [[0.7034, -0.0804, -0.1014], [-0.442, 1.2564, 0.2058], [-0.0851, 0.1994, 0.5758]] as [[number, number, number], [number, number, number], [number, number, number]],
+      rgbCam: [[1.9125, -1.0587, 0.1461], [-0.2249, 1.6466, -0.4217], [0.0099, -0.5093, 1.4994]] as [[number, number, number], [number, number, number], [number, number, number]],
+    };
+    const d = tempTintForMul(rc, [2.0931 / 0.9431, 1, 1.3414 / 0.9431]);
+    expect(d.temp).toBeGreaterThan(6000);
+    expect(d.temp).toBeLessThan(7000);
+    const m = mulForTempTint(rc, d.temp, d.tint);
+    expect(m[0]).toBeCloseTo(2.0931 / 0.9431, 2);
+    expect(m[2]).toBeCloseTo(1.3414 / 0.9431, 2);
+    // 撮影時の値（室内の照明）は昼光より低い色温度。撮影時のままなら倍率は 1
+    const a = asShotTempTint(rc);
+    expect(a.temp).toBeLessThan(5000);
+    expect(rawWbRel(rc, 0, 0)).toEqual([1, 1, 1]);
+    const rel = rawWbRel(rc, a.temp, a.tint);
+    expect(rel[0]).toBeCloseTo(1, 1);
+    expect(rel[2]).toBeCloseTo(1, 1);
+  });
+});
+
 describe('露光量のカーブ', () => {
-  it('白と黒の端は動かさず、中間はほぼ露光量の段数だけ変わる', async () => {
-    const { exposureCurve, exposureK } = await import('../engine/exposure');
-    for (const ev of [-3, -1, 1, 3]) {
-      const k = exposureK(ev);
-      expect(exposureCurve(0, k)).toBe(0);
-      expect(exposureCurve(1, k)).toBe(1);
-      // なめらかに単調に増える
-      let prev = 0;
+  it('黒は黒のまま、なめらかに単調に増え、0 段では何もしない', async () => {
+    const { exposureFn } = await import('../engine/exposure');
+    for (const ev of [-3, -1, -0.25, 0.7, 1, 3]) {
+      const f = exposureFn(ev);
+      expect(f(0)).toBe(0);
+      let prev = -1;
       for (let x = 0.01; x < 1; x += 0.01) {
-        const y = exposureCurve(x, k);
+        const y = f(x);
         expect(y).toBeGreaterThan(prev);
         prev = y;
       }
     }
-    expect(Math.log2(exposureCurve(0.18, exposureK(1)) / 0.18)).toBeCloseTo(1, 0);
-    expect(Math.log2(exposureCurve(0.18, exposureK(-1)) / 0.18)).toBeCloseTo(-1, 0);
-    // 上げても明るい部分はほとんど飛ばない（+2 段でも 0.9 は 1 にならない）
-    expect(exposureCurve(0.9, exposureK(2))).toBeLessThan(0.995);
-    // 0 段では何もしない
-    expect(exposureCurve(0.37, exposureK(0))).toBe(0.37);
+    expect(exposureFn(0)(0.37)).toBe(0.37);
+  });
+
+  it('測った値（JPEG の露光量）に近い：中間は 1 段で約 2.2 倍、明るくしても明るい所は飛びにくく、−2 段では白も下がる', async () => {
+    const { exposureFn } = await import('../engine/exposure');
+    const r1 = exposureFn(1)(0.2) / 0.2;
+    expect(r1).toBeGreaterThan(2);
+    expect(r1).toBeLessThan(2.4);
+    expect(exposureFn(-1)(0.2) / 0.2).toBeCloseTo(0.4, 1);
+    expect(exposureFn(2)(0.9)).toBeLessThan(0.997);
+    expect(exposureFn(-1)(1)).toBeGreaterThan(0.98);
+    expect(exposureFn(-2)(1)).toBeLessThan(0.6);
+    // +1 段を 2 回 ≒ +2 段
+    expect(Math.abs(exposureFn(1)(exposureFn(1)(0.1)) - exposureFn(2)(0.1))).toBeLessThan(0.02);
+  });
+});
+
+describe('コントラストのカーブ', () => {
+  it('曲線の中心が画像の明るさで動く：暗い画像ほど中心が低い（同じ中間の明るさが、暗い画像では明るく、明るい画像では暗くなる）', async () => {
+    const { toneFn } = await import('../engine/exposure');
+    const x = Math.pow(0.5, 2.2);
+    const dark = toneFn(0, 100, 0.12)(x);
+    const bright = toneFn(0, 100, 0.8)(x);
+    expect(dark).toBeGreaterThan(x);
+    expect(bright).toBeLessThan(x);
+    // 黒と白は動かない、0 では何もしない
+    expect(toneFn(0, 100, 0.5)(0)).toBe(0);
+    expect(toneFn(0, 100, 0.5)(1)).toBeGreaterThan(0.999);
+    expect(toneFn(0, 0, 0.5)(0.3)).toBe(0.3);
+  });
+});
+
+describe('色温度・色かぶり補正', () => {
+  const lin = (v: number) => (v / 255 <= 0.04045 ? v / 255 / 12.92 : Math.pow((v / 255 + 0.055) / 1.055, 2.4));
+  const enc = (v: number) => 255 * (v <= 0.0031308 ? 12.92 * v : 1.055 * Math.pow(v, 1 / 2.4) - 0.055);
+  const apply = (rgb: Vec3, temp: number, tint = 0) => wbApply(rgb.map(lin) as Vec3, wbLog({ temp, tint }, DEFAULT_TUNING), DEFAULT_TUNING).map(enc);
+
+  it('白は白のまま（どの色温度・色かぶりでも）', () => {
+    for (const [t, m] of [[-100, 0], [-30, 0], [30, 0], [100, 0], [0, 60], [-50, -50]]) {
+      expect(apply([255, 255, 255], t, m).every((v) => v > 254.5)).toBe(true);
+    }
+  });
+
+  it('灰色の動きが測った値（JPEG の色温度 −30・+30）とほぼ同じで、明るいほど色づきが弱い', () => {
+    const near = (a: number[], b: number[], tol: number) => a.every((v, i) => Math.abs(v - b[i]) <= tol);
+    expect(near(apply([128, 128, 128], -30), [110, 138, 177], 3)).toBe(true);
+    expect(near(apply([128, 128, 128], 30), [177, 156, 123], 3)).toBe(true);
+    expect(near(apply([230, 230, 230], -30), [225, 234, 249], 3)).toBe(true);
+    const spread = (c: number[]) => Math.max(...c) - Math.min(...c);
+    expect(spread(apply([242, 242, 242], -30))).toBeLessThan(spread(apply([128, 128, 128], -30)) / 3);
+  });
+
+  it('無補正なら値を変えない', () => {
+    const c: Vec3 = [0.2, 0.5, 0.7];
+    expect(wbApply(c, wbLog({ temp: 0, tint: 0 }, DEFAULT_TUNING), DEFAULT_TUNING)).toBe(c);
+  });
+
+  it('ホワイトバランスのスポイト：色かぶりした灰色が無彩色になる値を求める', () => {
+    for (const rgb of [[177, 156, 123], [110, 138, 177], [140, 128, 150]] as Vec3[]) {
+      const c = rgb.map(lin) as Vec3;
+      const { temp, tint } = neutralizeWb(c, DEFAULT_TUNING, 0.5);
+      const o = wbApply(c, wbLog({ temp, tint }, DEFAULT_TUNING), DEFAULT_TUNING).map(enc);
+      expect(Math.max(...o) - Math.min(...o)).toBeLessThan(6);
+    }
+  });
+
+  it('ホワイトバランスの自動：明るい写真でも、全部を白に張り付かせて無彩色とみなさない', () => {
+    // 以前は明るい色で −100・−100（全部が白に張り付く）を選んでいた
+    for (const rgb of [[216, 210, 206], [205, 204, 200], [177, 181, 185]] as Vec3[]) {
+      const { temp, tint } = neutralizeWb(rgb.map(lin) as Vec3, DEFAULT_TUNING);
+      expect(Math.abs(temp)).toBeLessThan(15);
+      expect(Math.abs(tint)).toBeLessThan(15);
+    }
+  });
+
+  it('ホワイトバランスの自動：灰色に近い所を重く見て、空のような色の多い所に引っぱられない', async () => {
+    const { estimateLight } = await import('../engine/autoWb');
+    // 8 割が青空、2 割が灰色の画像
+    const w = 100, h = 50;
+    const data = new Uint8ClampedArray(w * h * 4);
+    for (let i = 0; i < w * h; i++) data.set(i < w * 40 ? [70, 120, 210, 255] : [140, 140, 140, 255], i * 4);
+    const sky = neutralizeWb(estimateLight({ data, width: w, height: h } as ImageData), DEFAULT_TUNING);
+    expect(Math.abs(sky.temp) + Math.abs(sky.tint)).toBeLessThan(10);
+    // 少し黄色っぽく色かぶりした灰色の画像は、青へ打ち消す向きに直す（強い色かぶりは、空や夕焼けと見分けられないので控えめにしか直さない）
+    for (let i = 0; i < w * h; i++) data.set(i % 2 ? [150, 135, 115, 255] : [110, 99, 84, 255], i * 4);
+    const warm = neutralizeWb(estimateLight({ data, width: w, height: h } as ImageData), DEFAULT_TUNING);
+    expect(warm.temp).toBeLessThan(-8);
   });
 });

@@ -1,7 +1,7 @@
 // 自動補正の計算：写真の明るさの分布から、ライトの6項目と自然な彩度を決める
 import type { Vec3 } from './Renderer';
 import type { LightSettings } from '../model/edit';
-import { exposureCurve, exposureK } from './exposure';
+import { exposureFn } from './exposure';
 
 const LIN = (() => {
   const t = new Float32Array(256);
@@ -19,14 +19,19 @@ export interface AutoToneResult extends LightSettings {
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
 
 /**
- * gain はホワイトバランスの倍率（露光量は含めない）。
+ * wb はホワイトバランス（色温度・色かぶり補正）をかける関数（露光量は含めない）。
  * 1. 露光量：明るさの対数平均が中間の明るさ（リニア 0.16）に近づくように
  * 2. ハイライト・シャドウ：明るい側・暗い側に寄った分布を中央へ戻す
  * 3. 白レベル・黒レベル：明るい端・暗い端が白・黒の近くまで届くように
  * 4. コントラスト：明るさのばらつきが小さい写真ほど上げる
  * 5. 自然な彩度：色の薄い写真ほど上げる
  */
-export function computeAutoTone(img: { data: Uint8ClampedArray | Uint8Array }, gain: Vec3): AutoToneResult {
+export function computeAutoTone(
+  img: { data: Uint8ClampedArray | Uint8Array },
+  wb: (c: Vec3) => Vec3 = (c) => c,
+  /** 露光量の効き方（ev 段 → リニアの値の変換）。RAW はトーンカーブの前に倍率を掛ける形 */
+  exposure: (ev: number) => (x: number) => number = exposureFn,
+): AutoToneResult {
   const d = img.data;
   const total = d.length / 4;
   const step = Math.max(1, Math.floor(total / 150_000));
@@ -36,9 +41,7 @@ export function computeAutoTone(img: { data: Uint8ClampedArray | Uint8Array }, g
   for (let i = 0; i < total; i += step) {
     const k = i * 4;
     if (d[k + 3] < 128) continue;
-    const r = LIN[d[k]] * gain[0];
-    const g = LIN[d[k + 1]] * gain[1];
-    const b = LIN[d[k + 2]] * gain[2];
+    const [r, g, b] = wb([LIN[d[k]], LIN[d[k + 1]], LIN[d[k + 2]]]);
     const y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
     ys.push(y);
     logSum += Math.log(y + 1e-4);
@@ -49,13 +52,18 @@ export function computeAutoTone(img: { data: Uint8ClampedArray | Uint8Array }, g
   const sorted = Float32Array.from(ys).sort();
   const pct = (q: number) => sorted[Math.min(n - 1, Math.max(0, Math.round(q * (n - 1))))];
 
-  // 1. 露光量
-  const logAvg = Math.exp(logSum / n);
-  // 露光量は白と黒の端を動かさないカーブなので、上げても明るい部分は飛ばない
-  let ev = Math.log2(0.16 / Math.max(logAvg, 1e-4)) * 0.8;
-  ev = clamp(Math.round(ev * 20) / 20, -2, 2);
-  const k = exposureK(ev);
-  const after = (y: number) => Math.min(1, Math.pow(exposureCurve(Math.min(y, 1), k), 1 / 2.2));
+  // 1. 露光量：明るさの対数平均を中間の明るさ（0.16）にする段数の 8 割（露光量のカーブで求める）
+  const logAvg = Math.min(1, Math.exp(logSum / n));
+  let lo = -2;
+  let hi = 2;
+  for (let k = 0; k < 30; k++) {
+    const mid = (lo + hi) / 2;
+    if (exposure(mid)(logAvg) < 0.16) lo = mid;
+    else hi = mid;
+  }
+  const ev = clamp(Math.round(((lo + hi) / 2) * 0.8 * 20) / 20, -2, 2);
+  const fn = exposure(ev);
+  const after = (y: number) => Math.min(1, Math.pow(fn(Math.min(y, 1)), 1 / 2.2));
 
   // 露光量を掛けたあとの知覚的な明るさ（0〜1）
   const P = (q: number) => after(pct(q));

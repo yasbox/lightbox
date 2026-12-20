@@ -14,6 +14,8 @@ export interface SliderSpec {
   /** Alt を押しながらドラッグしたときの表示（白飛び 2 ／ 黒つぶれ 3） */
   clip?: ClipMode;
   defaultValue?: number;
+  /** 値と目盛りの位置が比例しないとき（RAW の色温度など）：値 → 位置、位置 → 値 */
+  scale?: { toPos: (v: number) => number; fromPos: (p: number) => number; posMin: number; posMax: number };
 }
 
 interface Props {
@@ -115,10 +117,10 @@ export function Slider({ spec, value, disabled, onChange }: Props) {
       <input
         type="range"
         className={`range track-${spec.track ?? 'plain'}`}
-        min={spec.min}
-        max={spec.max}
-        step={spec.step}
-        value={value}
+        min={spec.scale ? spec.scale.posMin : spec.min}
+        max={spec.scale ? spec.scale.posMax : spec.max}
+        step={spec.scale ? 1 : spec.step}
+        value={spec.scale ? spec.scale.toPos(value) : value}
         disabled={disabled}
         onPointerDown={(e) => {
           txn.current = newTxn();
@@ -127,7 +129,7 @@ export function Slider({ spec, value, disabled, onChange }: Props) {
         onPointerUp={endDrag}
         onPointerCancel={endDrag}
         onLostPointerCapture={endDrag}
-        onChange={(e) => onChange(Number(e.target.value), txn.current)}
+        onChange={(e) => onChange(spec.scale ? clamp(spec.scale.fromPos(Number(e.target.value))) : Number(e.target.value), txn.current)}
         onDoubleClick={() => onChange(def, undefined)}
       />
     </div>

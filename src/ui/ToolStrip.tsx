@@ -1,6 +1,6 @@
-// ツール列（修復・マスクは置かない）
-import { Crop, History, Info, Layers, SlidersHorizontal } from 'lucide-react';
-import { openPanel, toggleCrop } from '../state/commands';
+// ツール列（修復・マスクは置かない。モザイクは画像の一部をブラシで塗って隠す道具）
+import { Crop, Grid3x3, History, Info, Layers, SlidersHorizontal } from 'lucide-react';
+import { openPanel, toggleCrop, toggleRedact } from '../state/commands';
 import { useStore } from '../state/store';
 
 export function ToolStrip() {
@@ -19,6 +19,9 @@ export function ToolStrip() {
         <button className={`tool-btn${view === 'crop' ? ' is-on' : ''}`} title="切り抜き（C）" disabled={!has} onClick={toggleCrop}>
           <Crop size={20} />
         </button>
+        <button className={`tool-btn${view === 'redact' ? ' is-on' : ''}`} title="モザイク（M）：画像の一部をブラシで塗って隠す" disabled={!has} onClick={toggleRedact}>
+          <Grid3x3 size={20} />
+        </button>
         <button className={`tool-btn${on('presets')}`} title="プリセット（Shift+P）" disabled={!has} onClick={() => openPanel('presets')}>
           <Layers size={20} />
         </button>
@@ -27,7 +30,7 @@ export function ToolStrip() {
         <button className={`tool-btn${on('versions')}`} title="バージョン（V）" disabled={!has} onClick={() => openPanel('versions')}>
           <History size={20} />
         </button>
-        <button className={`tool-btn${panel === 'info' && view !== 'crop' ? ' is-on' : ''}`} title="情報（I）" disabled={!has} onClick={() => openPanel('info')}>
+        <button className={`tool-btn${panel === 'info' && view !== 'crop' && view !== 'redact' ? ' is-on' : ''}`} title="情報（I）" disabled={!has} onClick={() => openPanel('info')}>
           <Info size={20} />
         </button>
       </div>

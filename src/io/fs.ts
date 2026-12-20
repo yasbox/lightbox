@@ -1,5 +1,5 @@
 import { get, set } from 'idb-keyval';
-import { IMAGE_EXTENSIONS, isHeicName, isImageName } from './decode';
+import { isHeicName, isImageName, SUPPORTED_EXTENSIONS } from './decode';
 import type { Photo, Session } from '../model/types';
 import type { Collision } from '../model/exportOptions';
 
@@ -23,7 +23,7 @@ export async function pickImageFiles(): Promise<FileSystemFileHandle[]> {
   return window.showOpenFilePicker({
     id: 'photos',
     multiple: true,
-    types: [{ description: '画像', accept: { 'image/*': IMAGE_EXTENSIONS.map((e) => `.${e}`) } }],
+    types: [{ description: '画像・RAW', accept: { 'image/*': SUPPORTED_EXTENSIONS.map((e) => `.${e}`) } }],
   });
 }
 

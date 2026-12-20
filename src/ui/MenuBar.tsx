@@ -9,6 +9,7 @@ import {
   removalTargets,
   setView,
   toggleCrop,
+  toggleRedact,
   toggleFullscreen,
   toggleZoom,
 } from '../state/commands';
@@ -119,6 +120,7 @@ export function MenuBar({ fileInput }: { fileInput: React.RefObject<HTMLInputEle
         { label: '詳細', shortcut: 'D', action: () => setView('detail'), checked: s.view === 'detail', disabled: !hasPhotos },
         { label: '編集', shortcut: 'E', action: () => openPanel('edit'), checked: s.view === 'edit', disabled: !hasPhotos },
         { label: '切り抜き', shortcut: 'C', action: toggleCrop, checked: s.view === 'crop', disabled: !hasPhotos },
+        { label: 'モザイク', shortcut: 'M', action: toggleRedact, checked: s.view === 'redact', disabled: !hasPhotos },
         'sep',
         { label: 'フォルダパネル', action: () => { setState({ leftOpen: !s.leftOpen }); saveUiPrefs(); }, checked: s.leftOpen },
         { label: 'フィルムストリップ', action: () => { setState({ filmstripOpen: !s.filmstripOpen }); saveUiPrefs(); }, checked: s.filmstripOpen },

@@ -100,7 +100,7 @@ export function GridView({ fileInput }: { fileInput: React.RefObject<HTMLInputEl
               <ImagePlus size={16} /> 写真を追加
             </button>
           </div>
-          <p className="dim small">JPEG・PNG・WebP・AVIF・TIFF に対応。元画像は書き換えません。</p>
+          <p className="dim small">JPEG・PNG・WebP・AVIF・TIFF・RAW に対応。元画像は書き換えません。</p>
         </div>
       </div>
     );

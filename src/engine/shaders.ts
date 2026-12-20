@@ -1,3 +1,5 @@
+import { HS_N, HS_STEP, HS_X0 } from './highlightsShadows';
+import { RAW_TONE } from './rawLook';
 // WebGL2 (GLSL ES 3.00) のシェーダー。
 // 中間テクスチャはすべて「画像の上が t=1」の向きで持ち、最終パスでだけ必要に応じて上下を反転する。
 
@@ -18,19 +20,82 @@ const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
 float lum(vec3 c) { return dot(c, LUMA); }
 `;
 
-// 露光量のカーブ（engine/exposure.ts と同じ式）。白と黒の端は動かさず中間を上げ下げする。
-// 明るさ（輝度）にだけ掛けて RGB の比率は保つ（色ごとに掛けると、明るい色のチャンネルだけが残って色が変わるため）。輝度が 1 以上ならそのまま
+// 色温度・色かぶり補正と露光量（JPEG の動きを測って合わせた形。engine/Renderer.ts の wbApply・engine/exposure.ts と同じ）。
+// どちらも ProPhoto RGB（リニア）で赤・緑・青それぞれにかけ、sRGB に戻してはみ出した色は wbGamut で丸める。
+// 色温度・色かぶり補正：各チャンネルに倍率 exp(uWbL·w) を掛ける。w はそのチャンネル自身の明るさで決まり、暗い所・中間で 1、
+// 白に近づくほど 0（白は白のまま。明るい所ほど色づきが弱い）。どのチャンネルも下げずに足す向きに動かすので、全体は少し明るくなる。
+// 露光量：各チャンネルに明るさの曲線（表 uExpLut）を掛ける。明るくすると明るい色ほど白に寄り、暗くすると淡い色の色が濃くなる
 const EXPOSURE = /* glsl */ `
-vec3 exposureCurve(vec3 c, float k) {
+uniform vec3 uWbL;
+uniform float uWbU0;
+uniform float uWbQ;
+uniform bool uExpOn;
+// 露光量の表：知覚的な明るさ u = x^(1/2.2) を等分した点での出力（リニア）。横 1 行
+uniform sampler2D uExpLut;
+// 行ごとに並べた行列。v * M で「M・v」になる
+const mat3 S2P = mat3(0.529346, 0.330073, 0.140581, 0.098374, 0.873461, 0.028165, 0.016883, 0.117672, 0.865444);
+const mat3 P2S = mat3(2.034076, -0.727334, -0.306742, -0.228813, 1.23173, -0.002917, -0.00857, -0.153287, 1.161856);
+// sRGB からはみ出した色の丸め方：0 を下回る分は切る。いちばん明るいチャンネルが 1 を超えたら、全体を同じ割合で暗くした色と、
+// 明るさを保って彩度を下げた色を混ぜる（いちばん明るいのが赤なら 0.18、緑なら 0.54、青なら 1 の割合で彩度を下げる方へ）
+vec3 wbGamut(vec3 s) {
+  vec3 c = max(s, 0.0);
+  float m = c.r;
+  float k = 0.18;
+  if (c.g > m) { m = c.g; k = 0.54; }
+  if (c.b > m) { m = c.b; k = 1.0; }
+  if (m <= 1.0) return c;
   float y = lum(c);
-  if (k == 1.0 || y <= 0.0 || y >= 1.0) return c;
-  return c * (k / (1.0 + (k - 1.0) * y));
+  vec3 desat = y >= 1.0 ? vec3(1.0) : y + (c - y) * ((1.0 - y) / (m - y));
+  return clamp(mix(c / m, desat, k), 0.0, 1.0);
+}
+float expCh(float x) {
+  int n = textureSize(uExpLut, 0).x;
+  float f = pow(clamp(x, 0.0, 1.0), 1.0 / 2.2) * float(n - 1);
+  int i = min(int(floor(f)), n - 2);
+  return mix(texelFetch(uExpLut, ivec2(i, 0), 0).r, texelFetch(uExpLut, ivec2(i + 1, 0), 0).r, f - float(i));
+}
+vec3 wbExp(vec3 c) {
+  bool wb = uWbL != vec3(0.0);
+  if (!wb && !uExpOn) return c;
+  vec3 p = max(c * S2P, 0.0);
+  if (wb) {
+    vec3 u = pow(min(p, vec3(1.0)), vec3(1.0 / 2.2));
+    vec3 w = pow(clamp((1.0 - u) / (1.0 - uWbU0), 0.0, 1.0), vec3(uWbQ));
+    p *= exp(uWbL * w);
+  }
+  if (uExpOn) p = vec3(expCh(p.r), expCh(p.g), expCh(p.b));
+  return wbGamut(p * P2S);
 }
 `;
 
 const DECODE = /* glsl */ `
 float dec(float x) { return x <= 0.04045 ? x / 12.92 : pow((x + 0.055) / 1.055, 2.4); }
 vec3 decode(vec3 c) { return vec3(dec(c.r), dec(c.g), dec(c.b)); }
+
+// RAW：元画像はカメラの色（撮影時のホワイトバランスで白を合わせた 16bit・リニア）。ホワイトバランスの倍率 → sRGB → 露光量 → 初めの見た目のトーンカーブ
+// （engine/rawColor.ts の rawDisplay と同じ）。白飛びした所は、ホワイトバランスで色が付かないよう無彩色へ寄せる
+uniform bool uRaw;
+uniform vec3 uRawMul;
+uniform vec3 uRawM0;
+uniform vec3 uRawM1;
+uniform vec3 uRawM2;
+uniform float uRawGain;
+const float RAW_TONE[33] = float[33](${RAW_TONE.map((v) => v.toFixed(4)).join(', ')});
+float rawTone(float x) {
+  float u = pow(max(x, 0.0), 1.0 / 2.2) * 32.0;
+  if (u >= 32.0) return 1.0;
+  int i = int(u);
+  return pow(mix(RAW_TONE[i], RAW_TONE[i + 1], u - float(i)), 2.2);
+}
+vec3 rawDisplay(vec3 cam) {
+  float mx = max(cam.r, max(cam.g, cam.b));
+  vec3 c = cam * uRawMul;
+  c = mix(c, vec3((c.r + c.g + c.b) / 3.0), smoothstep(0.9, 1.0, mx));
+  vec3 s = max(vec3(dot(uRawM0, c), dot(uRawM1, c), dot(uRawM2, c)), 0.0) * uRawGain;
+  return vec3(rawTone(s.r), rawTone(s.g), rawTone(s.b));
+}
+// 元画像の値 → リニアの sRGB（JPEG などは sRGB の値を展開、RAW は初めの見た目まで）
+vec3 srcLin(vec3 t) { return uRaw ? rawDisplay(t) : decode(t); }
 `;
 
 // 元画像（RGBA8、sRGB の値のまま、上の行が 0）→ 切り抜き・回転を反映し、リニア化してホワイトバランス・露光量を掛けた画像。
@@ -43,12 +108,10 @@ uniform int uMode;
 uniform float uLod;
 uniform bool uTransparent;
 uniform vec2 uOutSize;
-uniform vec3 uGain;
-uniform float uExpK;
 
 vec4 fetchLin(ivec2 p, ivec2 sz) {
   vec4 t = texelFetch(uSrc, clamp(p, ivec2(0), sz - 1), 0);
-  return vec4(decode(t.rgb), t.a);
+  return vec4(srcLin(t.rgb), t.a);
 }
 
 vec4 crWeights(float t) {
@@ -73,6 +136,37 @@ vec4 bicubic(vec2 s, ivec2 sz) {
   return vec4(max(acc.rgb, 0.0), clamp(acc.a, 0.0, 1.0));
 }
 
+// モザイク（画像の一部をブラシで塗って隠す）：範囲の画像（効果ごとに 1 枚、不透明度が塗りの濃さ）は元画像に重なる。uMaskOn は効果ごとに塗りがあるか。
+// モザイクは元画像の格子（uMosaicPx の正方形）にそろえ、ブロックの中心で縮小版（ミップマップ）を読んでブロックの平均にする。
+// ぼかしは周りの 12 点を縮小版で読んで平均する。塗りつぶしは最終パスで掛ける
+uniform bool uRedact;
+uniform vec3 uMaskOn;
+uniform sampler2D uMaskM;
+uniform sampler2D uMaskB;
+uniform float uMosaicPx;
+uniform float uBlurPx;
+vec4 redactPre(vec4 col, vec2 s, vec2 szf) {
+  if (!uRedact) return col;
+  vec2 mu = s / szf;
+  vec2 m = vec2(uMaskOn.x > 0.5 ? texture(uMaskM, mu).a : 0.0, uMaskOn.y > 0.5 ? texture(uMaskB, mu).a : 0.0);
+  if (m.y > 0.002) {
+    float lod = log2(max(uBlurPx * 0.5, 1.0));
+    vec3 acc = srcLin(textureLod(uSrc, clamp(s, vec2(0.5), szf - 0.5) / szf, lod).rgb);
+    for (int i = 0; i < 12; i++) {
+      float a = float(i) * 0.5236;
+      vec2 o = vec2(cos(a), sin(a)) * uBlurPx * (i % 2 == 0 ? 0.5 : 1.0);
+      acc += srcLin(textureLod(uSrc, clamp(s + o, vec2(0.5), szf - 0.5) / szf, lod).rgb);
+    }
+    col.rgb = mix(col.rgb, acc / 13.0, m.y);
+  }
+  if (m.x > 0.002) {
+    vec2 bc = (floor(s / uMosaicPx) + 0.5) * uMosaicPx;
+    vec3 mc = srcLin(textureLod(uSrc, clamp(bc, vec2(0.5), szf - 0.5) / szf, log2(max(uMosaicPx, 1.0))).rgb);
+    col.rgb = mix(col.rgb, mc, m.x);
+  }
+  return col;
+}
+
 void main() {
   // 出力の画素（左上原点）→ 元画像の画素
   vec2 outPx = vec2(gl_FragCoord.x, uOutSize.y - gl_FragCoord.y);
@@ -90,11 +184,12 @@ void main() {
     col = bicubic(s, sz);
   } else {
     vec4 t = textureLod(uSrc, clamp(s, vec2(0.5), szf - 0.5) / szf, uLod);
-    col = vec4(decode(t.rgb), t.a);
+    col = vec4(srcLin(t.rgb), t.a);
   }
-  vec3 g = col.rgb * uGain;
-  // 解析用（uMode 2）は、最終パスと同じく色温度などで 1 を超えた分を色ごとに切ってから露光量を掛ける
-  if (uMode == 2) g = exposureCurve(min(g, vec3(1.0)), uExpK);
+  col = redactPre(col, s, szf);
+  vec3 g = col.rgb;
+  // 解析用（uMode 2）は、最終パスと同じく色温度・色かぶり補正と露光量を掛ける（それ以外は補正前の値のまま。補正は最終パスで掛ける）
+  if (uMode == 2) g = wbExp(g);
   outColor = vec4(g, col.a);
 }`;
 
@@ -216,10 +311,9 @@ void main() {
 export const LUMA_FS = HEADER + EXPOSURE + /* glsl */ `
 uniform sampler2D uLin;
 uniform bool uPerc;
-uniform float uExpK;
 void main() {
   vec4 c = texelFetch(uLin, ivec2(gl_FragCoord.xy), 0);
-  float y = max(lum(exposureCurve(min(c.rgb, vec3(1.0)), uExpK)), 1e-5);
+  float y = max(lum(wbExp(c.rgb)), 1e-5);
   outColor = vec4((uPerc ? pow(y, 1.0 / 2.2) : log2(y)) * c.a, c.a, 0.0, 1.0);
 }`;
 
@@ -239,6 +333,24 @@ void main() {
     wsum += w;
   }
   outColor = vec4(sum / wsum, 0.0, 1.0);
+}`;
+
+// ソフトフォーカスのにじみ：解析用の縮小画像（リニア RGB）のガウスぼかし（1方向）
+export const GLOW_FS = HEADER + /* glsl */ `
+uniform sampler2D uTex;
+uniform vec2 uStep;
+uniform float uSigma;
+uniform int uR;
+void main() {
+  vec3 sum = vec3(0.0);
+  float wsum = 0.0;
+  for (int i = -uR; i <= uR; i++) {
+    float fi = float(i);
+    float w = exp(-0.5 * fi * fi / (uSigma * uSigma));
+    sum += max(texture(uTex, vUv + uStep * fi).rgb, 0.0) * w;
+    wsum += w;
+  }
+  outColor = vec4(sum / wsum, 1.0);
 }`;
 
 // ノイズ軽減：1方向のバイラテラルフィルタを横・縦の2回かける。
@@ -360,10 +472,19 @@ uniform sampler2D uDzCoef;
 uniform sampler2D uSrc;
 uniform sampler2D uLinRef;
 uniform sampler2D uSharpBlur;
-uniform sampler2D uToneCoef;
 uniform sampler2D uRegionCoef;
-uniform vec3 uGain;
-uniform float uExpK;
+uniform sampler2D uHsLut;
+uniform bool uRedact;
+uniform vec3 uMaskOn;
+uniform sampler2D uMaskM;
+uniform sampler2D uMaskB;
+uniform sampler2D uMaskF;
+uniform vec3 uFill;
+uniform sampler2D uTexMCoef;
+uniform sampler2D uGlow;
+uniform float uSoft;
+uniform int uSoftType;
+uniform vec2 uHsRef;
 uniform mat3 uM;
 uniform bool uExact;
 uniform vec4 uWin;
@@ -379,11 +500,8 @@ uniform bool uFlipY;
 uniform float uSeed;
 uniform vec3 uA;
 
-uniform float uContrast;
 uniform float uHighlights;
 uniform float uShadows;
-uniform float uWhites;
-uniform float uBlacks;
 uniform float uTexture;
 uniform float uClarity;
 uniform float uDehaze;
@@ -402,32 +520,13 @@ uniform float uSharpen;
 uniform float uSharpDetail;
 uniform float uSharpMask;
 
-uniform float uHNegAmt;
-uniform float uHNegStart;
-uniform float uHDetail;
-uniform float uHContrast;
-uniform float uHPixel;
-uniform float uHRegion;
-uniform float uHRegionLow;
-uniform float uHGate;
-uniform float uHPosRegionLow;
-uniform float uHPosContrast;
-uniform float uHPosStart;
-uniform float uSStart;
-uniform float uSPosAmt;
-uniform float uSNegAmt;
-uniform float uSRegionLow;
-uniform float uSFloor;
-uniform float uSContrast;
-uniform float uHPosAmt;
-uniform float uHlRef;
-uniform float uBlRef;
 uniform float uKC;
 uniform float uKT;
+uniform float uKTNeg;
+uniform float uKTM;
+uniform float uKTMNeg;
+uniform float uTexEdgeM;
 uniform float uTexEdge;
-uniform float uContrastK;
-uniform float uWhitesK;
-uniform float uBlacksK;
 uniform float uDzStrength;
 uniform float uDzToe;
 uniform float uDzLocal;
@@ -436,24 +535,21 @@ uniform float uDzNegVeil;
 uniform float uDzNegLocal;
 uniform float uDzNegBright;
 uniform float uSatKPos;
-uniform float uVibK;
-uniform float uVibRange;
+
+// ハイライト・シャドウの表（行 row、基準からの段数 x）を直線で補って読む
+float hsTab(int row, float x) {
+  float p = clamp((x - (${HS_X0.toFixed(4)})) / ${HS_STEP.toFixed(4)}, 0.0, ${(HS_N - 1).toFixed(1)});
+  int i = min(int(p), ${HS_N - 2});
+  float a = texelFetch(uHsLut, ivec2(i, row), 0).r;
+  float b = texelFetch(uHsLut, ivec2(i + 1, row), 0).r;
+  return mix(a, b, p - float(i));
+}
 
 float srgbEnc1(float x) { return x <= 0.0031308 ? 12.92 * x : 1.055 * pow(x, 1.0 / 2.4) - 0.055; }
 vec3 srgbEnc(vec3 c) { return vec3(srgbEnc1(c.r), srgbEnc1(c.g), srgbEnc1(c.b)); }
 float srgbDec1(float x) { return x <= 0.04045 ? x / 12.92 : pow((x + 0.055) / 1.055, 2.4); }
 vec3 srgbDec(vec3 c) { return vec3(srgbDec1(c.r), srgbDec1(c.g), srgbDec1(c.b)); }
 
-float smooth3(float x) { return x * x * (3.0 - 2.0 * x); }
-float invSmooth3(float x) { return 0.5 - sin(asin(1.0 - 2.0 * x) / 3.0); }
-
-// 知覚的な明るさ p（0〜1、1 超えも許す）に対するコントラストの S 字カーブ
-float contrastCurve(float p, float c) {
-  if (p >= 1.0) return p;
-  float x = max(p, 0.0);
-  float k = abs(c) * uContrastK;
-  return c > 0.0 ? mix(x, smooth3(x), k) : mix(x, invSmooth3(x), k);
-}
 
 vec3 lin2oklab(vec3 c) {
   float l = 0.4122214708 * c.r + 0.5363325363 * c.g + 0.0514459929 * c.b;
@@ -534,141 +630,29 @@ void main() {
   vec2 uv = vec2(cropN.x, 1.0 - cropN.y);
   // uLinRef は補正前の値（出力の基準）、uLin はノイズ軽減後の値（補正の入力）
   vec4 src = texelFetch(uLinRef, pl, 0);
-  // 色温度・色かぶり補正で 1 を超えた分は色ごとに切る（白い所も暖かくすれば黄色く、冷たくすれば青く色づく）
-  vec3 c = exposureCurve(min(texelFetch(uLin, pl, 0).rgb, vec3(1.0)), uExpK);
+  // 色温度・色かぶり補正 → 露光量
+  vec3 c = wbExp(texelFetch(uLin, pl, 0).rgb);
   float l0 = log2(max(lum(c), 1e-5));
   float p0 = pow(max(lum(c), 0.0), 1.0 / 2.2);
 
   // 局所処理の基準：解析用の縮小画像から求めた、輪郭を保ってぼかした明るさ（log2）。
-  // baseT はシャドウ用・baseH はハイライト用（広い範囲。ハイライト用は明るい所の中の明暗差をよりならす）、base はかすみの除去の明暗差用、base2 は明瞭度用
+  // base はかすみの除去の明暗差用、base2 は明瞭度用、baseR はハイライト・シャドウ用（広い範囲の明るさのまとまり）
   vec4 cf = uUseCoef ? texture(uCoef, uv) : vec4(0.0);
   float base = cf.x * l0 + cf.y;
   float base2 = cf.z * l0 + cf.w;
-  vec4 tcf = uUseCoef ? texture(uToneCoef, uv) : vec4(0.0);
-  float baseT = tcf.x * l0 + tcf.y;
-  float baseH = tcf.z * l0 + tcf.w;
   vec4 rcf = uUseCoef ? texture(uRegionCoef, uv) : vec4(0.0);
   float baseR = rcf.x * l0 + rcf.y;
-  // 写真の白（明るい方から 1% の明るさ。コントラストの後の値）。ハイライト・シャドウ・白レベルの範囲の基準
-  float Wimg = uUseCoef ? clamp(uContrast != 0.0 ? contrastCurve(uHlRef, uContrast) : uHlRef, 0.25, 1.0) : 1.0;
 
   // ---- 基本補正。明瞭度・テクスチャ・かすみの除去より先に掛ける ----
-  // コントラスト：知覚的な明るさの空間で RGB それぞれに S 字カーブ
-  if (uContrast != 0.0) {
-    vec3 p = srgbEnc(max(c, 0.0));
-    p = vec3(contrastCurve(p.r, uContrast), contrastCurve(p.g, uContrast), contrastCurve(p.b, uContrast));
-    c = srgbDec(max(p, 0.0));
-  }
-  // ハイライト・シャドウ：周りを含めた明るさ（輪郭を保ってぼかした明るさ）が白に近いほど／黒に近いほど強く効く。
-  // 境目を作らずなだらかに効き、中間の明るさはほとんど動かない。輝度だけを増減して RGB の比率は保つ
+  // ハイライト・シャドウ：まとまりの明るさ baseR が写真の基準（uHsRef：ハイライトは対数平均、シャドウはリニアの平均。log2）から
+  // 何段離れているかで、動かす段数を測った表から読む。まとまりの中は同じ比で動くので、中の明暗の比が保たれる。RGB の比率も保つ
   if (uUseCoef && (uHighlights != 0.0 || uShadows != 0.0)) {
-    float bp = pow(clamp(exp2(baseT), 0.0, 1.0), 1.0 / 2.2);
-    if (uContrast != 0.0) bp = contrastCurve(bp, uContrast); // コントラストを掛けた後の明るさで判断する
-    float bh = pow(clamp(exp2(baseH), 0.0, 1.0), 1.0 / 2.2);
-    if (uContrast != 0.0) bh = contrastCurve(bh, uContrast);
-    // ハイライトかどうかは、周りの明るさとその点自体の明るさを混ぜて判断する（暗い所に囲まれた小さな明るい所にも効くように）
-    bh = mix(bh, pow(max(lum(c), 0.0), 1.0 / 2.2), uHPixel);
-    // ハイライトの範囲は「写真の白」W（明るい方から 1% の明るさ）を基準に決める。明るい写真では W ≒ 1、暗い写真ではその中の明るい所に効く
-    float W = Wimg;
-    // 明るい所のまとまり（広い範囲でならした明るさ）。まとまりごとに同じ量だけ動かして、その中の明暗差（コントラスト）を保つ
-    float br = pow(clamp(exp2(baseR), 0.0, 1.0), 1.0 / 2.2);
-    if (uContrast != 0.0) br = contrastCurve(br, uContrast);
-    float xs = br / W;
-    float xe = bh / W;
-    // 効く範囲の中で強める明暗差：小さな差（模様など）はそのまま、大きな差（明るい所と暗い周り）はあまり強めない
-    float dh = pow(max(lum(c), 0.0), 1.0 / 2.2) - bh;
-    dh = dh / (1.0 + abs(dh) / 0.1);
-    if (uShadows != 0.0) {
-      // シャドウ：ハイライトと同じ考え方。暗いまとまりは、まとまりの明るさで判断して中のすべての点を同じ量だけ動かし（明暗差を保つ）、
-      // 明るい所に囲まれた小さな暗い所は、画素の周りの明るさ（bp）で判断する。範囲は写真の白 W を 1 とした明るさで決める
-      float s0 = max(uSStart, 0.05);
-      float sr = min(s0 + uSRegionLow, 0.95);
-      float vs = clamp((sr - xs) / sr, 0.0, 1.0);
-      float ve = clamp((s0 - bp / W) / s0, 0.0, 1.0);
-      float Ss = vs * vs * (3.0 - 2.0 * vs);
-      float Se = ve * ve * (3.0 - 2.0 * ve);
-      float sel = mix(Se, max(Ss, Se * (1.0 - Ss)), uHRegion);
-      // 持ち上げは露光量と同じく明るさの比で上げる（まとまりの中は同じ比。暗い所の中の明暗の比が保たれ、灰色っぽく平坦にならない。黒は黒のまま）。
-      // 一緒に動かす中間の明るさの分（sFloor）は、明るい所（写真の白を 1 として 0.4〜0.75）では弱める
-      float fl = uSFloor * (1.0 - smoothstep(0.4, 0.75, max(xs, bp / W)));
-      float p = pow(max(lum(c), 0.0), 1.0 / 2.2);
-      float pn;
-      if (uShadows > 0.0) {
-        // 持ち上げ：露光量と同じく比で上げる。暗いまとまりの中の明るい画素（暗い部屋の窓など）は、白飛びしないよう弱める
-        float ev = uShadows * uSPosAmt * mix(fl, 1.0, sel) * (1.0 - smoothstep(0.6, 1.0, p));
-        pn = p * exp2(ev / 2.2);
-      } else {
-        // 下げ：目で見た明るさで同じ量だけ下げる（比で下げると暗い所の中の明暗差が縮むため）。黒のすぐ手前（1.6|L| より暗い所）だけ弱めて黒は黒のまま
-        float L = uShadows * uSNegAmt * W * mix(fl, 1.0, sel);
-        pn = p + L * smoothstep(0.0, 1.6 * max(-L, 0.02), p);
-      }
-      // 暗い所の中の明暗差をさらに強める（既定 0）
-      float ds = p - bp;
-      ds = ds / (1.0 + abs(ds) / 0.08);
-      pn = max(pn + abs(uShadows) * uSContrast * sel * ds, 0.0);
-      if (p > 1e-5) c *= pow(pn / p, 2.2);
-    }
-    if (uHighlights != 0.0) {
-      float t0 = uHighlights > 0.0 ? uHPosStart : uHNegStart;
-      float tw = max(1.0 - t0, 0.05);
-      // まとまりの明るさは、効き始めより少し下からなだらかに効かせる（明るい所が動くとき、そのまとまりの暗めの所も一緒に動く）
-      float ts = t0 - (uHighlights > 0.0 ? uHPosRegionLow : uHRegionLow);
-      float us = clamp((xs - ts) / max(1.0 - ts, 0.05), 0.0, 1.0);
-      float ue = clamp((xe - t0) / tw, 0.0, 1.0);
-      float Ss = us * us * (3.0 - 2.0 * us);
-      float Se = ue * ue * (3.0 - 2.0 * ue);
-      // どれだけ動かすか：明るいまとまりの中ではまとまりの明るさで決め、中の暗い所も一緒に同じ量だけ動かす（明暗差を保つ）。
-      // 暗い所に囲まれた小さな明るい所は画素の明るさで決める。hGate を上げると、明るい所のそばの暗い画素を動かさない
-      float gate = mix(1.0, smoothstep(t0 - 0.25, t0 - 0.05, xe), uHGate);
-      float sel = mix(Se, max(Ss * gate, Se * (1.0 - Ss)), uHRegion);
-      float w = 4.0 * ue * (1.0 - ue);
-      float p = pow(max(lum(c), 0.0), 1.0 / 2.2);
-      float pn;
-      if (uHighlights > 0.0) {
-        // 持ち上げる：白までの残りの 8 割を超えないように丸める（白飛びさせない）。明るい細部だけ明暗差を強める
-        // 持ち上げ幅は、まとまりの中では同じ量（明暗差を保つ）。白の手前（1 − 1.8L より上）だけ持ち上げを弱めて白飛びさせない
-        // （弱める区間の傾きは 0.1 以上にして明るい順を入れ替えない）。明るい細部を強める分も同じく丸める
-        // プラス側はコントラストより全体を明るくすることを優先する（明るい細部を強める量は hPosContrast、既定 0）
-        float L = uHighlights * uHPosAmt * W * sel;
-        float add = L + uHighlights * uHPosContrast * w * max(dh, 0.0);
-        float k0 = 1.0 - 1.8 * max(L, 0.02);
-        pn = p + add * (1.0 - smoothstep(k0, 1.0, p));
-        pn = min(pn, max(p, 0.995));
-      } else {
-        // 下げる：下げ幅は 0.15 か、明るい順を入れ替えない上限（傾き 0.25 以上）の小さい方。暗い細部だけ明暗差を強める
-        float R = min(uHNegAmt, tw * W / 1.5 * 0.75);
-        float D = -uHighlights * R * sel;
-        float pm = bh > 1e-4 ? p * (bh - D) / bh : p;
-        pn = max(mix(pm, p - D, uHDetail) - uHighlights * uHContrast * w * min(dh, 0.0), 0.5 * pm);
-      }
-      if (p > 1e-5) c *= pow(max(pn, 0.0) / p, 2.2);
-    }
+    float ev = 0.0;
+    if (uHighlights != 0.0) ev += abs(uHighlights) * hsTab(uHighlights > 0.0 ? 1 : 0, baseR - uHsRef.x);
+    if (uShadows != 0.0) ev += abs(uShadows) * hsTab(uShadows > 0.0 ? 3 : 2, baseR - uHsRef.y);
+    c *= exp2(ev);
   }
-  // 白レベル・黒レベル：明るい側・暗い側を引き伸ばす（知覚的な明るさの空間で RGB それぞれ）
-  // 白レベル：写真の白の位置を動かす（ヒストグラムの一番右の端）。写真の白 W の半分から上に効き、
-  // ＋では W を白（＋100 で 1.15、白飛び気味）へ、暗い写真ではその中の一番明るい所を白へ近づける（最大 2 倍）。−では W を下げる（−100 で 0.85 倍）。
-  // 明るさにだけ掛けて色の比率は保つ（色ごとに掛けると鮮やかさが変わるため）
-  if (uWhites != 0.0) {
-    float p = pow(max(lum(c), 0.0), 1.0 / 2.2);
-    // ＋の行き先：写真の白を白（1）へ。白の先へはみ出す分（白飛び気味にする分）は、写真の白が 1 に近いほど大きく（1 なら今までと同じ 1.15）
-    float f = uWhites > 0.0 ? min((Wimg + uWhites * (1.0 - Wimg + uWhitesK * pow(Wimg, 4.0))) / Wimg, 2.0) : 1.0 + uWhites * uWhitesK;
-    float pn = p * (1.0 + (f - 1.0) * smoothstep(0.5, 1.0, p / Wimg));
-    if (p > 1e-5) c *= pow(pn / p, 2.2);
-  }
-  // 黒レベル：写真の黒の位置を動かす（ヒストグラムの一番左の端）。白レベルと対になる形で、白からの距離 q = 1 − 明るさ で考える。
-  // 写真の黒 B（暗い方から 1% の明るさ）から白までの半分より暗い所に効き、−では B を黒へ（−100 で黒つぶれ気味。白っぽい写真では一番暗い所を黒へ近づける）、
-  // ＋では B を上げる（＋100 で黒が 0.15 に）。明るさの変化分を各色に同じだけ足す（色の比率を保って持ち上げると、ほぼ黒の所の色ノイズが極端に強まるため）
-  if (uBlacks != 0.0) {
-    float Bimg = uUseCoef ? clamp(uContrast != 0.0 ? contrastCurve(uBlRef, uContrast) : uBlRef, 0.0, 0.5) : 0.0;
-    float Qb = 1.0 - Bimg;
-    float p = pow(max(lum(c), 0.0), 1.0 / 2.2);
-    float q = 1.0 - p;
-    // −の行き先：写真の黒を黒（0）へ。黒の先へはみ出す分（黒つぶれ気味にする分）は、写真の黒が 0 に近いほど大きく（0 なら今までと同じ）
-    float f = uBlacks < 0.0 ? min((Qb - uBlacks * (1.0 - Qb + uBlacksK * pow(Qb, 4.0))) / Qb, 2.0) : 1.0 - uBlacks * uBlacksK;
-    float qn = q * (1.0 + (f - 1.0) * smoothstep(0.5, 1.0, q / Qb));
-    float d = (1.0 - qn) - p;
-    c = pow(max(pow(max(c, vec3(0.0)), vec3(1.0 / 2.2)) + d, vec3(0.0)), vec3(2.2));
-  }
+  // （白レベル・黒レベルは wbExp で、露光量・コントラストに続けて ProPhoto RGB の赤・緑・青それぞれに掛け済み）
 
   // ---- 効果（かすみの除去・明瞭度・テクスチャ）とシャープ ----
   // かすみの除去。暗チャンネルから求めた霞の濃さ h（0〜1）に応じて、知覚的な明るさの空間で RGB それぞれを処理する。
@@ -718,10 +702,16 @@ void main() {
     }
   }
   if (uUseTex) {
+    // テクスチャ：細かな明暗差（出力の解像度でぼかした明るさとの差）と、中くらいの明暗差（解析用の縮小画像で輪郭を保ってならした
+    // 明るさとの差）を強める・弱める。どちらも大きな明暗差ほど控える（小さな明暗ほど強く効き、強い輪郭は縁取りしない）
     float lb = blurredAt(uTexBlur, pl, l0);
     float d3 = l0 - lb;
     float q = d3 / uTexEdge;
-    delta += uTexture * (uTexture > 0.0 ? uKT : 1.0) * d3 / (1.0 + q * q);
+    delta += uTexture * (uTexture > 0.0 ? uKT : uKTNeg) * d3 / (1.0 + q * q);
+    vec4 mc = texture(uTexMCoef, uv);
+    float dm = lb - (mc.x * lb + mc.y);
+    float qm = dm / uTexEdgeM;
+    delta += uTexture * (uTexture > 0.0 ? uKTM : uKTMNeg) * dm / (1.0 + qm * qm);
   }
   if (uUseSharp) {
     // シャープ：知覚的な明るさのアンシャープマスク。ディテールが低いほど大きな輪郭を控えて縁取りを防ぐ。
@@ -742,27 +732,64 @@ void main() {
   }
   c *= exp2(delta);
 
+  // ソフトフォーカス：解析用の縮小画像をぼかした光（リニア）を重ねる。
+  // レンズ風：光の量で混ぜる（明るい所の光が周りににじみ、芯は残る）。
+  // ディフュージョン：にじみをスクリーンで重ねる（明るい所がにじみ、暗い所が少し浮いて明暗差が下がる）。
+  // オートン：明るくした写真と、明るくしたにじみを掛け合わせる（どちらも約 1.5 段明るくする。明るく鮮やかで幻想的になる）
+  if (uSoft > 0.0) {
+    vec3 g = max(texture(uGlow, uv).rgb, 0.0);
+    if (uSoftType == 0) {
+      c = mix(c, g, 0.6 * uSoft);
+    } else {
+      vec3 p = srgbEnc(clamp(c, 0.0, 1.0));
+      vec3 pg = srgbEnc(clamp(g, 0.0, 1.0));
+      if (uSoftType == 1) {
+        p = 1.0 - (1.0 - p) * (1.0 - 0.85 * uSoft * pg);
+      } else {
+        vec3 q = 1.0 - p;
+        vec3 qg = 1.0 - pg;
+        vec3 a = 1.0 - q * q * q;
+        vec3 b = 1.0 - qg * qg * qg;
+        p = mix(p, a * b, 0.85 * uSoft);
+      }
+      c = srgbDec(p);
+    }
+  }
+
   if (uMono) c = vec3(lum(c));
 
-  // 自然な彩度・彩度：OKLab の彩度（C）だけを変え、明るさと色相は保つ
+  // 自然な彩度 → 彩度（JPEG を補正したときの動きを測って合わせた形）。
+  // 自然な彩度：灰色との差を k 倍する。k = 1 + uVibrance·(1 − S/S0)^P（uVibrance は値から求めた強さ。−は負）で、S（その色空間での (最大 − 最小)/最大）が小さい色ほど強く効く。
+  //   ＋は ProPhoto RGB（リニア）で赤緑青の最大と最小の中間を保つ（青は暗く深くなり、黄・緑は少し明るくなる）。
+  //   −は ProPhoto RGB（知覚的）で赤緑青の平均を保つ（色の薄い所はほぼ灰色になる）
+  // 彩度：リニアのまま、同じ明るさ（輝度）の灰色との差を k = 1 + 値（＋は uSatKPos 倍）にする。
+  // sRGB からはみ出した色は、色温度と同じ丸め方（wbGamut）で収める
   float dzSat = uDehaze > 0.0 ? uDehaze * uDzSat * (0.4 + 0.6 * dzH) : 0.0;
   if (!uMono && (uVibrance != 0.0 || uSaturation != 0.0 || dzSat != 0.0)) {
-    vec3 lab = lin2oklab(max(c, 0.0));
-    float C = length(lab.yz);
-    if (C > 1e-6) {
-      float h = atan(lab.z, lab.y);
-      float scale = (1.0 + uSaturation * (uSaturation > 0.0 ? uSatKPos : 1.0)) * (1.0 + dzSat);
-      if (uVibrance > 0.0) {
-        float w = 1.0 - smoothstep(0.0, uVibRange, C);
-        float hd = (h - 0.9) / 0.35;
-        float skin = 1.0 - 0.6 * exp(-hd * hd);
-        scale *= 1.0 + uVibrance * uVibK * w * skin;
-      } else if (uVibrance < 0.0) {
-        scale *= 1.0 + uVibrance * 0.85;
-      }
-      lab.yz *= max(scale, 0.0);
-      c = oklab2lin(lab);
+    vec3 c0 = max(c, 0.0);
+    if (uVibrance > 0.0) {
+      vec3 p = max(c0 * S2P, 0.0);
+      float mx = max(p.r, max(p.g, p.b));
+      float mn = min(p.r, min(p.g, p.b));
+      float S = mx > 1e-4 ? (mx - mn) / mx : 0.0;
+      float k = 1.0 + uVibrance * pow(1.0 - min(S / 0.92, 1.0), 0.44);
+      float g = 0.5 * (mx + mn);
+      c0 = max(g + k * (p - g), 0.0) * P2S;
+    } else if (uVibrance < 0.0) {
+      vec3 p = pow(max(c0 * S2P, 0.0), vec3(1.0 / 2.2));
+      float mx = max(p.r, max(p.g, p.b));
+      float mn = min(p.r, min(p.g, p.b));
+      float S = mx > 1e-4 ? (mx - mn) / mx : 0.0;
+      float k = max(1.0 + uVibrance * pow(1.0 - min(S / 0.98, 1.0), 0.36), 0.0);
+      float g = (p.r + p.g + p.b) / 3.0;
+      c0 = pow(max(g + k * (p - g), 0.0), vec3(2.2)) * P2S;
     }
+    float ks = max((1.0 + uSaturation * (uSaturation > 0.0 ? uSatKPos : 1.0)) * (1.0 + dzSat), 0.0);
+    if (ks != 1.0) {
+      float y = lum(c0);
+      c0 = y + ks * (c0 - y);
+    }
+    c = wbGamut(c0);
   }
 
   // 周辺光量補正（切り抜き後の画像の四隅）。丸み −100 で角の丸い長方形、0 で楕円、+100 で円。
@@ -827,14 +854,16 @@ void main() {
   // sRGB 化。出力は「元の 8bit 値 ＋ 補正による変化量」として求める。
   // 中間の 16bit 浮動小数の誤差が打ち消し合うので、無補正なら元の値と完全に一致する。
   // 回転などで元の画素と1対1に対応しない場合は、補間した値を基準にする。
-  vec3 cRef = src.rgb / uGain;
+  vec3 cRef = src.rgb;
   vec3 base0 = srgbEnc(clamp(cRef, 0.0, 1.0));
-  if (uExact) {
-    vec2 s = (uM * vec3(outPx, 1.0)).xy;
-    base0 = texelFetch(uSrc, ivec2(floor(s)), 0).rgb;
-  }
+  // モザイクの範囲（元画像に対する位置で読む）。モザイク・ぼかしの所は元の 8bit の値を基準にしない（元の画素が戻ってしまうため）
+  vec2 sR = (uM * vec3(outPx, 1.0)).xy;
+  vec2 mu = sR / vec2(textureSize(uSrc, 0));
+  vec3 mk = uRedact ? vec3(uMaskOn.x > 0.5 ? texture(uMaskM, mu).a : 0.0, uMaskOn.y > 0.5 ? texture(uMaskB, mu).a : 0.0, uMaskOn.z > 0.5 ? texture(uMaskF, mu).a : 0.0) : vec3(0.0);
+  if (uExact && mk.r + mk.g < 0.002) base0 = texelFetch(uSrc, ivec2(floor(sR)), 0).rgb;
   vec3 outP = base0 + (srgbEnc(clamp(c, 0.0, 1.0)) - srgbEnc(clamp(cRef, 0.0, 1.0)));
   // ±0.4 段階のノイズで、8bit 化で生じる縞を防ぐ（0.5 未満なので元の値は変わらない）
-  outP = clamp(outP, 0.0, 1.0) + (hash12(gl_FragCoord.xy + uSeed) - 0.5) * (0.8 / 255.0);
+  // 塗りつぶしは補正の後に掛け、指定した色そのものにする
+  outP = mix(clamp(outP, 0.0, 1.0), uFill, mk.b) + (hash12(gl_FragCoord.xy + uSeed) - 0.5) * (0.8 / 255.0) * (1.0 - mk.b);
   outColor = vec4(outP, src.a);
 }`;

@@ -3,6 +3,8 @@ import { neutralizeWb, type Vec3 } from '../../engine/Renderer';
 import { getState } from '../../state/store';
 import { editActive } from '../../state/editing';
 import { getPreview, previewPixels } from './previewCache';
+import { estimateLight, estimateLightRaw } from '../../engine/autoWb';
+import { tempTintForMul, type RawColor } from '../../engine/rawColor';
 
 const LIN = (() => {
   const t = new Float32Array(256);
@@ -12,28 +14,6 @@ const LIN = (() => {
   }
   return t;
 })();
-
-/** 写真全体の、極端に明るい・暗い部分を除いた平均色（グレーワールド法） */
-export function averageColor(img: ImageData): Vec3 {
-  const d = img.data;
-  const step = Math.max(1, Math.floor(d.length / 4 / 200_000)) * 4;
-  let r = 0;
-  let g = 0;
-  let b = 0;
-  let n = 0;
-  for (let i = 0; i < d.length; i += step) {
-    const R = LIN[d[i]];
-    const G = LIN[d[i + 1]];
-    const B = LIN[d[i + 2]];
-    const y = 0.2126 * R + 0.7152 * G + 0.0722 * B;
-    if (y < 0.02 || y > 0.9) continue;
-    r += R;
-    g += G;
-    b += B;
-    n++;
-  }
-  return n ? [r / n, g / n, b / n] : [1, 1, 1];
-}
 
 export function sampleColor(img: ImageData, x: number, y: number, radius = 2): Vec3 {
   let r = 0;
@@ -54,12 +34,52 @@ export function sampleColor(img: ImageData, x: number, y: number, radius = 2): V
   return [r / n, g / n, b / n];
 }
 
+/** RAW：撮影時の白に対する光の色 light を無彩色にする色温度（50 K 単位）・色かぶり補正 */
+function rawWbFor(raw: RawColor, light: Vec3): { temp: number; tint: number } {
+  // 撮影時の白で合わせたデータの中で光が light の色なので、倍率を light で割れば白になる（緑を 1 にそろえる）
+  const r = tempTintForMul(raw, [(raw.asShot[0] * light[1]) / light[0], 1, (raw.asShot[2] * light[1]) / light[2]]);
+  return { temp: Math.round(r.temp / 50) * 50, tint: Math.round(r.tint) };
+}
+
+/** RAW のカメラの色の 16bit の RGBA の、(x, y) の周りの平均（リニア） */
+function sampleRaw(rgba16: Uint16Array, w: number, h: number, x: number, y: number, radius = 2): Vec3 {
+  let r = 0;
+  let g = 0;
+  let b = 0;
+  let n = 0;
+  for (let j = -radius; j <= radius; j++) {
+    for (let i = -radius; i <= radius; i++) {
+      const px = Math.min(w - 1, Math.max(0, Math.round(x) + i));
+      const py = Math.min(h - 1, Math.max(0, Math.round(y) + j));
+      const k = (py * w + px) * 4;
+      r += rgba16[k];
+      g += rgba16[k + 1];
+      b += rgba16[k + 2];
+      n++;
+    }
+  }
+  return [Math.max(r, 1) / n, Math.max(g, 1) / n, Math.max(b, 1) / n];
+}
+
 export async function applyAutoWb() {
   const id = getState().activeId;
   if (!id) return;
   const p = await getPreview(id);
   if (getState().activeId !== id) return; // 待つ間に別の写真へ移った
-  const { temp, tint } = neutralizeWb(averageColor(previewPixels(p)), getState().tuning);
+  if (p.raw) {
+    const w = rawWbFor(p.raw.color, estimateLightRaw(p.raw.rgba16));
+    editActive(
+      (e) => {
+        e.color.wbMode = 'auto';
+        e.color.rawTemp = w.temp;
+        e.color.rawTint = w.tint;
+      },
+      'ホワイトバランス：自動',
+      'wb',
+    );
+    return;
+  }
+  const { temp, tint } = neutralizeWb(estimateLight(previewPixels(p)), getState().tuning);
   editActive(
     (e) => {
       e.color.wbMode = 'auto';
@@ -77,7 +97,20 @@ export async function applyWbPick(srcX: number, srcY: number) {
   if (!id) return;
   const p = await getPreview(id);
   if (getState().activeId !== id) return; // 待つ間に別の写真へ移った
-  const { temp, tint } = neutralizeWb(sampleColor(previewPixels(p), srcX, srcY), getState().tuning);
+  if (p.raw) {
+    const w = rawWbFor(p.raw.color, sampleRaw(p.raw.rgba16, p.raw.width, p.raw.height, srcX, srcY));
+    editActive(
+      (e) => {
+        e.color.wbMode = 'custom';
+        e.color.rawTemp = w.temp;
+        e.color.rawTint = w.tint;
+      },
+      'ホワイトバランス：選択ツール',
+      'wb',
+    );
+    return;
+  }
+  const { temp, tint } = neutralizeWb(sampleColor(previewPixels(p), srcX, srcY), getState().tuning, 0.5);
   editActive(
     (e) => {
       e.color.wbMode = 'custom';

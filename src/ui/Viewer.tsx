@@ -10,6 +10,8 @@ import { CropOverlay, cropLayout, type CropFreeze } from './CropOverlay';
 import { histogramDue, scheduleHistogram } from './viewer/histogram';
 import { getCachedPreview, getFullRes, getPreview, type Preview } from './viewer/previewCache';
 import { applyWbPick } from './viewer/whiteBalance';
+import { editActive } from '../state/editing';
+import type { RedactStroke } from '../model/redact';
 import { openContextMenu } from './ContextMenu';
 import { viewerMenu } from './contextMenus';
 import { ZOOM_MAX, ZOOM_STEPS, zoomStepsAboveFit } from '../state/commands';
@@ -130,6 +132,32 @@ export function Viewer() {
   const [glEpoch, setGlEpoch] = useState(0);
   const pressRef = useRef<Press | null>(null);
   const [scrubbing, setScrubbing] = useState(false);
+  // モザイク：塗っている途中の筆、Space を押しているか、ブラシの円の位置（画面）と直径
+  const strokeRef = useRef<{ pid: string; stroke: RedactStroke; frame: number } | null>(null);
+  const spaceRef = useRef(false);
+  const [brushAt, setBrushAt] = useState<{ x: number; y: number; d: number } | null>(null);
+  const redactErase = useStore((st) => st.redactBrush.erase);
+  const [, setSpace] = useState(false);
+  useEffect(() => {
+    const down = (e: KeyboardEvent) => {
+      if (e.key === ' ' && !spaceRef.current) {
+        spaceRef.current = true;
+        setSpace(true);
+      }
+    };
+    const up = (e: KeyboardEvent) => {
+      if (e.key === ' ') {
+        spaceRef.current = false;
+        setSpace(false);
+      }
+    };
+    window.addEventListener('keydown', down);
+    window.addEventListener('keyup', up);
+    return () => {
+      window.removeEventListener('keydown', down);
+      window.removeEventListener('keyup', up);
+    };
+  }, []);
   /** 直前に描いた結果（スポイトはこれで座標を戻す。info は大きさが変わったときだけ更新するため反転などに追いつかない） */
   const lastViewRef = useRef<ViewInfo | null>(null);
   /** 拡大表示の描き方（直前に描いたもの） */
@@ -227,7 +255,7 @@ export function Viewer() {
     const pv = previewRef.current;
     const srcScale = pv ? Math.min(1, Math.max(r.srcW, r.srcH) / Math.max(pv.originalWidth, pv.originalHeight)) : 1;
     if (s.compare && s.view !== 'crop' && beforeRef.current) {
-      r.render(toEngineParams(withoutTone(eff)), geom, spec, { srcScale });
+      r.render(toEngineParams(withoutTone(eff)), geom, spec, { srcScale, redact: eff.redact });
       const bc = beforeRef.current;
       bc.width = r.canvas.width;
       bc.height = r.canvas.height;
@@ -236,10 +264,10 @@ export function Viewer() {
     // 白飛び・黒つぶれの表示中は、ヒストグラムを表示用の色で数えないよう、先に通常の描画から数える
     const histNow = clipMode !== 0 && histogramDue();
     if (histNow) {
-      r.render(toEngineParams(eff), geom, spec, { srcScale });
+      r.render(toEngineParams(eff), geom, spec, { srcScale, redact: eff.redact });
       scheduleHistogram(canvasRef.current!);
     }
-    const v = r.render(toEngineParams(eff), geom, spec, { clipMode, srcScale });
+    const v = r.render(toEngineParams(eff), geom, spec, { clipMode, srcScale, redact: eff.redact });
     if (v && plan) {
       // 描いた範囲は整数の画素に合わせてあるので、実際の範囲からずらす量を求める（高倍率ではずれが目立つため）
       const layout: ZoomLayout = {
@@ -280,7 +308,7 @@ export function Viewer() {
     let alive = true;
     // 元画像が要るのは、縮小版では画素が足りない倍率のときだけ
     const pvc = getCachedPreview(activeId);
-    const ps = pvc ? Math.min(1, Math.max(pvc.bitmap.width, pvc.bitmap.height) / Math.max(pvc.originalWidth, pvc.originalHeight)) : 0.5;
+    const ps = pvc ? Math.min(1, Math.max(pvc.w, pvc.h) / Math.max(pvc.originalWidth, pvc.originalHeight)) : 0.5;
     const wantFull = zoom !== 'fit' && view !== 'crop' && zoom > ps * 1.01;
     const key = `${activeId}:${wantFull ? 'full' : 'prev'}`;
     if (key === sourceKey.current) return;
@@ -292,11 +320,11 @@ export function Viewer() {
         const p = await getPreview(activeId);
         if (!alive) return;
         previewRef.current = p;
-        let bitmap = p.bitmap;
-        if (wantFull) bitmap = await getFullRes(activeId);
+        const src = wantFull ? await getFullRes(activeId) : { bitmap: p.bitmap, raw: p.raw };
         if (!alive) return;
         r.airlight = p.airlight;
-        r.setSource(bitmap, bitmap.width, bitmap.height);
+        if (src.raw) r.setRawSource(src.raw);
+        else r.setSource(src.bitmap, src.bitmap.width, src.bitmap.height);
         sourceKey.current = key;
         setShownId(activeId);
         setLoading(false);
@@ -341,7 +369,7 @@ export function Viewer() {
     const s = getState();
     const photo = s.activeId ? s.photos[s.activeId] : null;
     if (!r || !pv || !pane || !photo || !r.hasImage()) return;
-    const ps = Math.min(1, Math.max(pv.bitmap.width, pv.bitmap.height) / Math.max(pv.originalWidth, pv.originalHeight));
+    const ps = Math.min(1, Math.max(pv.w, pv.h) / Math.max(pv.originalWidth, pv.originalHeight));
     const c = r.view(effectiveEdit(s, photo.edit).geometry, { mode: 'crop' }).cropPx;
     const k = Math.max(pv.originalWidth, pv.originalHeight) / Math.max(r.srcW, r.srcH);
     const cw = c.w * k;
@@ -436,6 +464,39 @@ export function Viewer() {
     return { fx: Math.min(1, (pane.clientWidth * dpr) / (c.w * z)), fy: Math.min(1, (pane.clientHeight * dpr) / (c.h * z)) };
   };
 
+  /** 画面の点 → 元画像に対する割合（0〜1）と、ブラシの直径（画面の px） */
+  const redactPoint = (e: { clientX: number; clientY: number }) => {
+    const canvas = canvasRef.current;
+    const r = rendererRef.current;
+    const lv = lastViewRef.current ?? info;
+    if (!canvas || !r || !lv || !r.srcW) return null;
+    const rect = canvas.getBoundingClientRect();
+    const ox = ((e.clientX - rect.left) / rect.width) * lv.outW;
+    const oy = ((e.clientY - rect.top) / rect.height) * lv.outH;
+    const m = lv.m;
+    const sx = m[0] * ox + m[3] * oy + m[6];
+    const sy = m[1] * ox + m[4] * oy + m[7];
+    // 画面の 1px が元画像テクスチャの何 px か
+    const k = Math.hypot(m[0], m[1]) * (lv.outW / rect.width);
+    const d = (getState().redactBrush.size * Math.max(r.srcW, r.srcH)) / k;
+    const inside = e.clientX >= rect.left && e.clientX <= rect.right && e.clientY >= rect.top && e.clientY <= rect.bottom;
+    return { x: sx / r.srcW, y: sy / r.srcH, d, inside };
+  };
+
+  /** 塗っている途中の筆を、試し表示（確定前の補正内容）で描く */
+  const showStroke = () => {
+    const cur = strokeRef.current;
+    if (!cur || cur.frame) return;
+    cur.frame = requestAnimationFrame(() => {
+      const c = strokeRef.current;
+      if (!c) return;
+      c.frame = 0;
+      const p = getState().photos[c.pid];
+      if (!p) return;
+      setState({ previewEdit: { ...p.edit, redact: { ...p.edit.redact, strokes: [...p.edit.redact.strokes, { ...c.stroke, points: c.stroke.points.slice() }] } } });
+    });
+  };
+
   // クリック：スポイト、全体表示⇔100%。拡大中のドラッグで移動。長押ししてから左右にドラッグで拡大・縮小
   const onPointerDown = (e: React.PointerEvent) => {
     if (e.button !== 0 || view === 'crop' || !info) return;
@@ -443,6 +504,16 @@ export function Viewer() {
     const rect = canvas.getBoundingClientRect();
     const inside = e.clientX >= rect.left && e.clientX <= rect.right && e.clientY >= rect.top && e.clientY <= rect.bottom;
     if (!inside) return;
+    // モザイク：ブラシで塗る（Alt を押しながらなら消しゴム。Space を押している間は表示を動かす）
+    if (view === 'redact' && !spaceRef.current && activeId) {
+      const pt = redactPoint(e);
+      if (!pt) return;
+      const b = getState().redactBrush;
+      strokeRef.current = { pid: activeId, stroke: { kind: b.kind, erase: b.erase || e.altKey, size: b.size, points: [pt.x, pt.y] }, frame: 0 };
+      showStroke();
+      (e.target as HTMLElement).setPointerCapture?.(e.pointerId);
+      return;
+    }
     if (getState().wbPicker) {
       const lv = lastViewRef.current ?? info;
       const ox = ((e.clientX - rect.left) / rect.width) * lv.outW;
@@ -452,9 +523,9 @@ export function Viewer() {
       let sy = m[1] * ox + m[4] * oy + m[7];
       const p = previewRef.current;
       const r = rendererRef.current;
-      if (p && r && r.srcW !== p.bitmap.width) {
-        sx *= p.bitmap.width / r.srcW;
-        sy *= p.bitmap.height / r.srcH;
+      if (p && r && r.srcW !== p.w) {
+        sx *= p.w / r.srcW;
+        sy *= p.h / r.srcH;
       }
       void applyWbPick(sx, sy);
       return;
@@ -491,6 +562,24 @@ export function Viewer() {
   };
 
   const onPointerMove = (e: React.PointerEvent) => {
+    if (view === 'redact') {
+      const pt = redactPoint(e);
+      setBrushAt(pt && pt.inside ? { x: e.clientX, y: e.clientY, d: pt.d } : null);
+      const cur = strokeRef.current;
+      if (cur && pt) {
+        const pts = cur.stroke.points;
+        // ブラシの直径の 1/8 以上動いたら点を足す（点を増やしすぎない）
+        const r = rendererRef.current!;
+        const long = Math.max(r.srcW, r.srcH);
+        const dx = (pt.x - pts[pts.length - 2]) * (r.srcW / long);
+        const dy = (pt.y - pts[pts.length - 1]) * (r.srcH / long);
+        if (Math.hypot(dx, dy) >= cur.stroke.size / 8) {
+          pts.push(pt.x, pt.y);
+          showStroke();
+        }
+        return;
+      }
+    }
     const p = pressRef.current;
     if (!p || !info) return;
     const dx = e.clientX - p.x;
@@ -524,7 +613,22 @@ export function Viewer() {
     return p;
   };
 
+  /** 塗り終わった筆を確定する（1 筆を 1 回の操作として取り消せる） */
+  const endStroke = () => {
+    const cur = strokeRef.current;
+    if (!cur) return false;
+    strokeRef.current = null;
+    if (cur.frame) cancelAnimationFrame(cur.frame);
+    const st = cur.stroke;
+    if (getState().activeId === cur.pid) {
+      editActive((e) => void e.redact.strokes.push({ ...st, points: st.points.map((v) => Math.round(v * 1e5) / 1e5) }), st.erase ? 'モザイク：消す' : 'モザイク：塗る', null);
+    }
+    setState({ previewEdit: null });
+    return true;
+  };
+
   const onPointerUp = (e: React.PointerEvent) => {
+    if (endStroke()) return;
     const p = endPress();
     if (!p || p.mode !== 'press' || !info) return;
     const st = getState();
@@ -537,7 +641,7 @@ export function Viewer() {
     }
   };
 
-  const cursor = wbPicker ? 'crosshair' : view === 'crop' ? 'default' : scrubbing ? 'ew-resize' : zoom !== 'fit' ? 'grab' : 'zoom-in';
+  const cursor = wbPicker ? 'crosshair' : view === 'crop' ? 'default' : view === 'redact' ? (spaceRef.current ? 'grab' : 'crosshair') : scrubbing ? 'ew-resize' : zoom !== 'fit' ? 'grab' : 'zoom-in';
 
   return (
     <div
@@ -547,7 +651,11 @@ export function Viewer() {
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
       onPointerUp={onPointerUp}
-      onPointerCancel={endPress}
+      onPointerCancel={() => {
+        endStroke();
+        endPress();
+      }}
+      onPointerLeave={() => setBrushAt(null)}
       onContextMenu={(e) => {
         e.preventDefault();
         if (view === 'crop' || !activeId) return;
@@ -555,6 +663,9 @@ export function Viewer() {
         openContextMenu(e, viewerMenu());
       }}
     >
+      {view === 'redact' && brushAt && !spaceRef.current && (
+        <div className={`redact-brush${redactErase ? ' erase' : ''}`} style={{ left: brushAt.x, top: brushAt.y, width: brushAt.d, height: brushAt.d }} />
+      )}
       {compare && (
         <div className="compare-pane">
           <canvas ref={beforeRef} className="photo" style={zoomShown ? canvasStyle : undefined} />

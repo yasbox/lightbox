@@ -199,33 +199,86 @@ try {
     };
     const w7 = await withBlacks(100);
     const w8 = await withBlacks(-100);
+    // 色温度：中間の灰色はしっかり青く・黄色くなり、白に近いほど色づきが弱く、白は白のまま（JPEG の色温度の動きを測って合わせた形）
+    const rgbAt = (pts) =>
+      app((pts) => {
+        const c = document.querySelector('.single-pane canvas.photo');
+        const o = new OffscreenCanvas(c.width, c.height);
+        const g = o.getContext('2d');
+        g.drawImage(c, 0, 0);
+        return pts.map(([x, y]) => [...g.getImageData(Math.round(c.width * x), Math.round(c.height * y), 1, 1).data.slice(0, 3)]);
+      }, pts);
+    // 灰色の帯の 8 段目（中間）・14 段目（白に近い）・15 段目（白）
+    const wbPts = [8, 14, 15].map((i) => [0.1 + (i + 0.5) * 0.05, 0.86]);
+    const withTemp = async (v) => {
+      await app((v) => {
+        const s = window.__app.getState();
+        const e = s.photos[s.activeId].edit;
+        window.__app.setState({ previewEdit: { ...e, color: { ...e.color, temp: v } } });
+      }, v);
+      await page.waitForTimeout(600);
+      return rgbAt(wbPts);
+    };
+    const tCool = await withTemp(-30);
+    const tWarm = await withTemp(30);
+    // ソフトフォーカス（レンズ風）：灰色の帯の 8 段目と 9 段目の境目のすぐ両側
+    const edge = () =>
+      app(() => {
+        const c = document.querySelector('.single-pane canvas.photo');
+        const o = new OffscreenCanvas(c.width, c.height);
+        const g = o.getContext('2d');
+        g.drawImage(c, 0, 0);
+        const at = (x) => g.getImageData(Math.round(c.width * x), Math.round(c.height * 0.86), 1, 1).data[1];
+        return [at(0.494), at(0.506)];
+      });
+    await app(() => window.__app.setState({ previewEdit: null }));
+    await page.waitForTimeout(400);
+    const sf0 = await edge();
+    await app(() => {
+      const s = window.__app.getState();
+      const e = s.photos[s.activeId].edit;
+      window.__app.setState({ previewEdit: { ...e, effects: { ...e.effects, softFocus: 100 } } });
+    });
+    await page.waitForTimeout(600);
+    const sf1 = await edge();
+    const wSoft = await wedge();
+    check(
+      '色温度 ±30：中間の灰色はしっかり色づき、白に近いほど色づきが弱く、白は白のまま',
+      tCool[0][2] - tCool[0][0] > 45 && tCool[1][2] - tCool[1][0] < 25 && tCool[2].every((v) => v >= 254) && tWarm[0][0] - tWarm[0][2] > 35 && tWarm[2].every((v) => v >= 254),
+      `−30：中間 ${tCool[0]}・白に近い ${tCool[1]}・白 ${tCool[2]}、+30：中間 ${tWarm[0]}・白 ${tWarm[2]}`,
+    );
     await app(() => window.__app.setState({ previewEdit: null }));
     await page.waitForTimeout(300);
     const ordered = (w) => w.slice(0, 16).every((v, i) => i === 0 || v >= w[i - 1] - 2);
     check(
-      'ハイライト −100 で明るい空が下がり、中間より暗い所（灰色の帯の中ほど）は動かず、明るい順は入れ替わらない',
-      ordered(w1) && w1[16] < w0[16] - 8 && w1[16] >= w1[17] && Math.abs(w1[9] - w0[9]) <= 3 && Math.abs(w1[5] - w0[5]) <= 3,
-      `空 ${w0.slice(16).join(',')} → ${w1.slice(16).join(',')}、帯 ${w0.slice(9, 16).join(',')} → ${w1.slice(9, 16).join(',')}`,
+      'ハイライト −100（JPEG の動きを測って合わせた形）：明るい空と白に近い所が下がり（白も少し下がる）、暗い所はほとんど動かず、明るい順は入れ替わらない',
+      ordered(w1) && w1[16] < w0[16] - 8 && w1[14] < w0[14] - 8 && w1[15] < w0[15] - 5 && Math.abs(w1[2] - w0[2]) <= 3,
+      `元 ${[2, 5, 9, 12, 14, 15, 16, 17].map((i) => w0[i]).join(',')} → ${[2, 5, 9, 12, 14, 15, 16, 17].map((i) => w1[i]).join(',')}`,
     );
     check(
-      'ハイライト ＋100 で中間から上が全体に明るくなるが、白飛びはせず、暗い所は動かず、明るい順も入れ替わらない',
-      ordered(w2) && w2[16] > w0[16] + 2 && w2[16] < 255 && w2[14] < 255 && w2[15] >= 253 && w2[9] > w0[9] + 5 && Math.abs(w2[2] - w0[2]) <= 3,
-      `空 ${w0.slice(16).join(',')} → ${w2.slice(16).join(',')}、帯 ${[2, 9, 10, 11, 12, 13, 14, 15].map((i) => w0[i]).join(',')} → ${[2, 9, 10, 11, 12, 13, 14, 15].map((i) => w2[i]).join(',')}`,
+      'ハイライト ＋100（JPEG の動きを測って合わせた形）：明るい空と中間から上が明るくなり、暗い所はほとんど動かず、明るい順は入れ替わらない',
+      ordered(w2) && w2[16] > w0[16] + 5 && w2[12] > w0[12] + 5 && Math.abs(w2[2] - w0[2]) <= 3,
+      `元 ${[2, 5, 9, 12, 14, 15, 16, 17].map((i) => w0[i]).join(',')} → ${[2, 5, 9, 12, 14, 15, 16, 17].map((i) => w2[i]).join(',')}`,
     );
     check(
-      '白レベル ±100 で一番明るい端が上下し（＋では白に寄って白飛び気味、−では白が明るい灰色に）、中間より暗い所は動かない',
-      ordered(w5) && ordered(w6) && w5[13] > w0[13] + 8 && w5[16] > w0[16] && w6[15] < w0[15] - 25 && w6[15] > 180 && Math.abs(w5[5] - w0[5]) <= 3 && Math.abs(w6[5] - w0[5]) <= 3,
+      '白レベル ±100（JPEG の動きを測って合わせた形）：＋では中間から上が大きく明るくなって白に寄り、−では明るい所が下がるが真っ白は白のまま、暗い所はほとんど動かない',
+      ordered(w5) && ordered(w6) && w5[9] > w0[9] + 25 && w5[15] >= 254 && w6[13] < w0[13] - 15 && w6[15] >= 250 && Math.abs(w6[5] - w0[5]) <= 6,
       `元 ${[5, 9, 11, 13, 15, 16].map((i) => w0[i]).join(',')} → ＋100 ${[5, 9, 11, 13, 15, 16].map((i) => w5[i]).join(',')}／−100 ${[5, 9, 11, 13, 15, 16].map((i) => w6[i]).join(',')}`,
     );
     check(
-      '黒レベル ±100 で一番暗い端が上下し（＋では黒が暗い灰色に、−では黒に寄って黒つぶれ気味に）、中間より明るい所は動かない',
-      ordered(w7) && ordered(w8) && w7[0] > 20 && w8[2] < w0[2] - 15 && Math.abs(w7[12] - w0[12]) <= 3 && Math.abs(w8[12] - w0[12]) <= 3,
+      '黒レベル ±100（JPEG の動きを測って合わせた形）：＋では暗い所が持ち上がり（黒は黒のまま）、−では暗い所が黒につぶれ中間も下がる。明るい所はあまり動かない',
+      ordered(w7) && ordered(w8) && w7[1] > w0[1] + 5 && w7[3] > w0[3] + 10 && Math.abs(w7[12] - w0[12]) <= 6 && w8[2] === 0 && w8[5] < w0[5] - 30 && w8[12] > 180,
       `元 ${[0, 1, 2, 3, 5, 12].map((i) => w0[i]).join(',')} → ＋100 ${[0, 1, 2, 3, 5, 12].map((i) => w7[i]).join(',')}／−100 ${[0, 1, 2, 3, 5, 12].map((i) => w8[i]).join(',')}`,
     );
     check(
       'シャドウ ±100 で暗い所（暗いまとまりの中の明るめの所も）が上下し、明るい空は動かず、黒は黒のままで明るい順も入れ替わらない',
       ordered(w3) && ordered(w4) && w3[0] <= 3 && w4[0] <= 3 && w3[2] > w0[2] + 8 && w4[2] < w0[2] - 5 && Math.abs(w3[16] - w0[16]) <= 3 && Math.abs(w4[16] - w0[16]) <= 3,
       `元 ${[0, 1, 2, 3, 4, 5, 6, 16].map((i) => w0[i]).join(',')} → ＋100 ${[0, 1, 2, 3, 4, 5, 6, 16].map((i) => w3[i]).join(',')}／−100 ${[0, 1, 2, 3, 4, 5, 6, 16].map((i) => w4[i]).join(',')}`,
+    );
+    check(
+      'ソフトフォーカス 100（レンズ風）：明暗の境目がなだらかになり（境目のすぐ両側の差が縮む）、明るい順は保たれる',
+      sf1[1] - sf1[0] < (sf0[1] - sf0[0]) * 0.75 && ordered(wSoft),
+      `境目の両側 ${sf0.join(',')} → ${sf1.join(',')}、帯 ${w0.slice(0, 16).join(',')} → ${wSoft.slice(0, 16).join(',')}`,
     );
   }
 
@@ -382,18 +435,21 @@ try {
   );
   await setNum('かすみの除去', 0);
 
-  // 露光量は白と黒の端を動かさないカーブ（上げても白飛びしにくい）
+  // 露光量（JPEG の露光量の動きを測って合わせた形）：明るい所はなだらかに白へ近づく。−1 段では白に近い所はほぼ残り、−2 段では白も下がる
   await setNum('露光量', 2);
   await settle();
   const ev2 = await imgStats();
+  await setNum('露光量', -1);
+  await settle();
+  const evm1 = await imgStats();
   await setNum('露光量', -2);
   await settle();
   const evm2 = await imgStats();
   await setNum('露光量', 0);
   check(
-    '露光量 ±2：中間が大きく明るく・暗くなるが、＋でも白飛びはほとんど増えず、−でも白い所は明るいまま',
-    ev2.mean > b0.mean + 30 && ev2.hi <= b0.hi + 0.02 && evm2.mean < b0.mean - 30 && evm2.p99 >= b0.p99 * 0.85,
-    `+2 ${fmt({ mean: ev2.mean, hi: ev2.hi })}、−2 ${fmt({ mean: evm2.mean, p99: evm2.p99 })}（前 ${fmt({ mean: b0.mean, hi: b0.hi, p99: b0.p99 })}）`,
+    '露光量 ±2：中間が大きく明るく・暗くなり、＋でも白飛びは少し増える程度。−1 では白に近い所はほぼ残り、−2 では白も下がる',
+    ev2.mean > b0.mean + 30 && ev2.hi <= b0.hi + 0.06 && evm2.mean < b0.mean - 30 && evm1.p99 >= b0.p99 * 0.88 && evm2.p99 < b0.p99 * 0.85,
+    `+2 ${fmt({ mean: ev2.mean, hi: ev2.hi })}、−1 ${fmt({ p99: evm1.p99 })}、−2 ${fmt({ mean: evm2.mean, p99: evm2.p99 })}（前 ${fmt({ mean: b0.mean, hi: b0.hi, p99: b0.p99 })}）`,
   );
 
   await page.locator('.right-panel .panel-buttons button', { hasText: /^自動$/ }).click();
@@ -404,6 +460,61 @@ try {
   s = await st();
   check('「自動」でライトが自動で設定され、Ctrl+Z 一回で戻せる', Object.values(s.photos[ids[p2]].edit.light).every((v) => v === 0), JSON.stringify(autoLight));
 
+  // ホワイトバランスの「自動」：色温度・色かぶり補正が穏やかな値になり、写真が真っ白にならない（以前は明るい写真で −100・−100 を選んでいた）
+  await page.locator('.wb-row select').selectOption('auto');
+  await waitFor((id) => window.__app.getState().photos[id].edit.color.wbMode === 'auto', ids[p2]);
+  await settle();
+  s = await st();
+  const autoWb = s.photos[ids[p2]].edit.color;
+  const awb = await imgStats();
+  await page.keyboard.press('Control+z');
+  await settle();
+  check(
+    'ホワイトバランスの「自動」：色温度・色かぶり補正が穏やかな値になり、写真が真っ白にならない',
+    Math.abs(autoWb.temp) <= 40 && Math.abs(autoWb.tint) <= 40 && awb.mean < 235 && Math.abs(awb.mean - b0.mean) < 40,
+    `色温度 ${autoWb.temp}・色かぶり補正 ${autoWb.tint}、明るさ ${b0.mean.toFixed(1)} → ${awb.mean.toFixed(1)}`,
+  );
+
+  // モザイク：M キーで入り、写真の上をドラッグして塗る。塗りつぶしは指定した色になり、Ctrl+Z で 1 筆ずつ戻せる
+  {
+    await page.keyboard.press('m');
+    await waitFor(() => window.__app.getState().view === 'redact');
+    const panelOk = (await page.locator('.right-panel .panel-title', { hasText: 'モザイク' }).count()) === 1;
+    const box = await page.locator('.single-pane canvas.photo').boundingBox();
+    const drag = async (x0, y0, x1, y1) => {
+      await page.mouse.move(box.x + box.width * x0, box.y + box.height * y0);
+      await page.mouse.down();
+      for (let i = 1; i <= 6; i++) await page.mouse.move(box.x + box.width * (x0 + ((x1 - x0) * i) / 6), box.y + box.height * (y0 + ((y1 - y0) * i) / 6));
+      await page.mouse.up();
+    };
+    await drag(0.25, 0.3, 0.45, 0.3);
+    await page.locator('.right-panel .btn', { hasText: '塗りつぶし' }).click();
+    await page.locator('.redact-swatch[title="白"]').click();
+    await drag(0.7, 0.6, 0.72, 0.6);
+    await settle();
+    s = await st();
+    const strokes = s.photos[ids[p2]].edit.redact.strokes;
+    const fillPx = await app(() => {
+      const c = document.querySelector('.single-pane canvas.photo');
+      const o = new OffscreenCanvas(c.width, c.height);
+      o.getContext('2d').drawImage(c, 0, 0);
+      return [...o.getContext('2d').getImageData(Math.round(c.width * 0.71), Math.round(c.height * 0.6), 1, 1).data.slice(0, 3)];
+    });
+    await page.keyboard.press('Control+z');
+    s = await st();
+    const afterUndo = s.photos[ids[p2]].edit.redact.strokes.length;
+    await page.keyboard.press('Escape');
+    await waitFor(() => window.__app.getState().view === 'edit');
+    check(
+      'モザイク：M で入り、ドラッグで塗れる。塗りつぶしは指定した色（白）になり、Ctrl+Z で 1 筆戻り、Esc で編集へ戻る',
+      panelOk && strokes.length === 2 && strokes[0].kind === 'mosaic' && strokes[1].kind === 'fill' && fillPx.every((v) => v >= 252) && afterUndo === 1,
+      `筆 ${strokes.map((x) => x.kind).join(',')}、塗りつぶしの所 ${fillPx.join(',')}、取り消し後 ${afterUndo} 筆`,
+    );
+    // 後の確認に影響しないよう消しておく
+    await app((id) => window.__app.editing.updateEdits([id], (e) => ({ ...e, redact: { ...e.redact, strokes: [] } }), 'モザイクをすべて消す'), ids[p2]);
+    await settle();
+  }
+
   await page.locator('.right-panel .panel-buttons button', { hasText: '白黒' }).click();
   await settle();
   const mono = await imgStats();
@@ -411,7 +522,7 @@ try {
   check('「白黒」で無彩色になり、自然な彩度・彩度は使えなくなる', mono.chroma < 1.5 && vibDisabled === 1, `色の差 ${mono.chroma.toFixed(2)}`);
   await page.locator('.right-panel .panel-buttons button', { hasText: '白黒' }).click();
 
-  await page.locator('.slider-group .disclosure').first().click();
+  await page.locator('.slider-group', { has: page.locator('label:text-is("周辺光量補正")') }).locator('.disclosure').click();
   const sub = await page.locator('.slider', { has: page.locator('label:text-is("中心点")') }).isVisible();
   await setNum('周辺光量補正', -80);
   await settle();

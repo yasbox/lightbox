@@ -3,7 +3,7 @@ import { db, getSetting, putSetting, requestPersistence, withQuotaRetry } from '
 import { cloneEdit, defaultEdit, editHash, isEdited, normalizeEdit, reconcileCrop } from '../model/edit';
 import { samplePresets } from '../model/presets';
 import type { HistoryRecord, Photo, Session } from '../model/types';
-import { HEIC_MESSAGE, isHeicName, isImageName, makeThumbnail, readExif } from '../io/decode';
+import { HEIC_MESSAGE, isHeicName, isImageName, isRawName, makeThumbnail, readExif } from '../io/decode';
 import {
   ensurePermission,
   forgetFile,
@@ -150,7 +150,7 @@ export async function loadSession(id: string) {
     anchorId: order[0] ?? null,
     previousId: null,
     zoom: 'fit',
-    view: getState().view === 'crop' ? 'edit' : getState().view,
+    view: getState().view === 'crop' || getState().view === 'redact' ? 'edit' : getState().view,
   }));
 
   // 保存済みのサムネイルを表示する
@@ -482,7 +482,10 @@ export async function ensureThumbnails() {
   const run = ++thumbRun;
   const sessionId = getState().sessionId;
   const have = new Set(await db.thumbnails.where('photoId').anyOf(getState().order).primaryKeys());
-  const todo = getState().order.filter((id) => !have.has(id));
+  // RAW で、カメラの色のデータが無い古いサムネイル（RAW を 8bit の画像として扱っていた版で作ったもの）も作り直す
+  const rawIds = getState().order.filter((id) => have.has(id) && isRawName(getState().photos[id]?.name ?? ''));
+  const oldRaw = new Set(rawIds.length ? (await db.thumbnails.bulkGet(rawIds)).filter((r) => r && !r.rawCam).map((r) => r!.photoId) : []);
+  const todo = getState().order.filter((id) => !have.has(id) || oldRaw.has(id));
   if (!todo.length) return;
   const t0 = performance.now();
   let next = 0;
@@ -495,13 +498,13 @@ export async function ensureThumbnails() {
         const file = await photoFile(id);
         const [thumb, exif] = await Promise.all([makeThumbnail(file), readExif(file)]);
         if (getState().sessionId !== sessionId) return;
-        const rec = { photoId: id, original: thumb.blob };
+        const rec = { photoId: id, original: thumb.blob, rawCam: thumb.rawCam };
         await withQuotaRetry(() => db.thumbnails.put(rec), new Set(getState().order));
         const sizeWasUnknown = !(getState().photos[id]?.width > 0);
         setState((s) => {
           const p = s.photos[id];
           if (!p) return {};
-          const photo = { ...p, width: thumb.width, height: thumb.height, exif: exif ?? p.exif };
+          const photo = { ...p, width: thumb.width, height: thumb.height, exif: exif ?? p.exif, raw: thumb.raw ?? p.raw };
           return {
             photos: { ...s.photos, [id]: photo },
             thumbs: { ...s.thumbs, [id]: thumbUrlFor(rec, photo.edit) },

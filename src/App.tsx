@@ -1,6 +1,7 @@
 // 画面全体の配置
 import { useEffect, useRef, useState } from 'react';
 import { init, openFileHandles, openFiles, openFolder } from './state/library';
+import { SUPPORTED_EXTENSIONS } from './io/decode';
 import { useStore } from './state/store';
 import { clearUndo } from './state/editing';
 import { BottomBar } from './ui/BottomBar';
@@ -13,6 +14,7 @@ import { InfoPanel } from './ui/InfoPanel';
 import { MenuBar } from './ui/MenuBar';
 import { PermissionBanner, Toasts, UpdateBanner } from './ui/Overlays';
 import { PresetsPanel } from './ui/PresetsPanel';
+import { RedactPanel } from './ui/RedactPanel';
 import { ToolStrip } from './ui/ToolStrip';
 import { TopBar } from './ui/TopBar';
 import { VersionsPanel } from './ui/VersionsPanel';
@@ -54,10 +56,12 @@ export default function App() {
   const isGrid = view === 'grid' || view === 'squareGrid';
   const chrome = !fullscreen;
   const showLeft = leftOpen && !panelsHidden && chrome;
-  const showRight = !panelsHidden && chrome && (view === 'edit' || view === 'crop' || rightPanel === 'info');
+  const showRight = !panelsHidden && chrome && (view === 'edit' || view === 'crop' || view === 'redact' || rightPanel === 'info');
   const right =
     view === 'crop' ? (
       <CropPanel />
+    ) : view === 'redact' ? (
+      <RedactPanel />
     ) : rightPanel === 'info' ? (
       <InfoPanel />
     ) : rightPanel === 'presets' ? (
@@ -123,7 +127,7 @@ export default function App() {
         ref={fileInput}
         type="file"
         multiple
-        accept="image/*,.tif,.tiff"
+        accept={['image/*', ...SUPPORTED_EXTENSIONS.map((e) => `.${e}`)].join(',')}
         hidden
         onChange={(e) => {
           void openFiles([...(e.target.files ?? [])]);

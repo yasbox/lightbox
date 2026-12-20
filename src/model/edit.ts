@@ -1,5 +1,7 @@
 // 補正内容の形と、コピー・同期・プリセットで使う「項目」の定義
 import { ALL_SLIDERS, type EditParams } from '../engine/params';
+import { RAW_TEMP_MAX, RAW_TEMP_MIN, RAW_TINT_MAX, RAW_TINT_MIN } from '../engine/rawColor';
+import { cloneRedact, DEFAULT_REDACT, isRedactDefault, normalizeRedact, type RedactSettings } from './redact';
 import { aspectRatioOf, fitCrop, maxCenteredCrop, orientedSize } from './geometry';
 
 export type WbMode = 'asShot' | 'auto' | 'custom';
@@ -18,6 +20,10 @@ export interface ColorSettings {
   wbMode: WbMode;
   temp: number;
   tint: number;
+  /** RAW の色温度 K（2000〜50000。0 なら撮影時のまま）。JPEG などでは使わない */
+  rawTemp: number;
+  /** RAW の色かぶり補正（−150〜150。rawTemp が 0 なら使わない） */
+  rawTint: number;
   vibrance: number;
   saturation: number;
   /** 白黒（パネル上部の「白黒」） */
@@ -44,6 +50,12 @@ export interface EffectsSettings {
   grainSize: number;
   /** 0〜100（既定 50） */
   grainRoughness: number;
+  /** ソフトフォーカス。0〜100 */
+  softFocus: number;
+  /** にじみの広がり。0〜100（既定 50） */
+  softFocusSpread: number;
+  /** 種類：0 レンズ風、1 ディフュージョン、2 オートン */
+  softFocusType: number;
 }
 
 export interface DetailSettings {
@@ -92,6 +104,8 @@ export interface EditSettings {
   effects: EffectsSettings;
   detail: DetailSettings;
   geometry: GeometrySettings;
+  /** モザイク（画像の一部をブラシで塗って隠す。写真ごとのもので、コピー・同期・プリセットの対象にしない） */
+  redact: RedactSettings;
 }
 
 export const FULL_CROP: CropRect = { x: 0, y: 0, w: 1, h: 1 };
@@ -99,7 +113,7 @@ export const FULL_CROP: CropRect = { x: 0, y: 0, w: 1, h: 1 };
 export const DEFAULT_EDIT: EditSettings = {
   schemaVersion: 1,
   light: { exposure: 0, contrast: 0, highlights: 0, shadows: 0, whites: 0, blacks: 0 },
-  color: { wbMode: 'asShot', temp: 0, tint: 0, vibrance: 0, saturation: 0, monochrome: false },
+  color: { wbMode: 'asShot', temp: 0, tint: 0, rawTemp: 0, rawTint: 0, vibrance: 0, saturation: 0, monochrome: false },
   effects: {
     texture: 0,
     clarity: 0,
@@ -112,9 +126,13 @@ export const DEFAULT_EDIT: EditSettings = {
     grainAmount: 0,
     grainSize: 25,
     grainRoughness: 50,
+    softFocus: 0,
+    softFocusSpread: 50,
+    softFocusType: 0,
   },
   detail: { sharpenAmount: 0, sharpenRadius: 1, sharpenDetail: 25, sharpenMasking: 0, noiseLuminance: 0, noiseColor: 0, blur: 0, blurRadius: 1 },
   geometry: { crop: { ...FULL_CROP }, aspect: 'original', angle: 0, rotate90: 0, flipH: false, flipV: false },
+  redact: DEFAULT_REDACT,
 };
 
 export function cloneEdit(e: EditSettings): EditSettings {
@@ -125,6 +143,7 @@ export function cloneEdit(e: EditSettings): EditSettings {
     effects: { ...e.effects },
     detail: { ...e.detail },
     geometry: { ...e.geometry, crop: { ...e.geometry.crop } },
+    redact: cloneRedact(e.redact ?? DEFAULT_REDACT),
   };
 }
 
@@ -164,6 +183,10 @@ export function normalizeEdit(raw: unknown): EditSettings {
   const d = DEFAULT_EDIT;
   const color = cleanGroup(d.color, r.color);
   if (!['asShot', 'auto', 'custom'].includes(color.wbMode)) color.wbMode = 'asShot';
+  if (color.rawTemp !== 0) color.rawTemp = clampTo(color.rawTemp, RAW_TEMP_MIN, RAW_TEMP_MAX);
+  color.rawTint = clampTo(color.rawTint, RAW_TINT_MIN, RAW_TINT_MAX);
+  const effects = cleanGroup(d.effects, r.effects);
+  if (![0, 1, 2].includes(effects.softFocusType)) effects.softFocusType = 0;
   const rg = isObj(r.geometry) ? r.geometry : {};
   const rc = isObj(rg.crop) ? rg.crop : {};
   const x = finite(rc.x) ? clampTo(rc.x, 0, 1) : 0;
@@ -174,7 +197,7 @@ export function normalizeEdit(raw: unknown): EditSettings {
     schemaVersion: 1,
     light: cleanGroup(d.light, r.light),
     color,
-    effects: cleanGroup(d.effects, r.effects),
+    effects,
     detail: cleanGroup(d.detail, r.detail),
     geometry: {
       crop: { x, y, w, h },
@@ -184,6 +207,7 @@ export function normalizeEdit(raw: unknown): EditSettings {
       flipH: rg.flipH === true,
       flipV: rg.flipV === true,
     },
+    redact: normalizeRedact(r.redact),
   };
 }
 
@@ -193,6 +217,8 @@ export function toEngineParams(e: EditSettings): EditParams {
     ...e.light,
     temp: e.color.temp,
     tint: e.color.tint,
+    rawTemp: e.color.rawTemp,
+    rawTint: e.color.rawTint,
     vibrance: e.color.vibrance,
     saturation: e.color.saturation,
     monochrome: e.color.monochrome ? 1 : 0,
@@ -201,9 +227,9 @@ export function toEngineParams(e: EditSettings): EditParams {
   };
 }
 
-/** 色調・効果の補正値を既定値にしたもの（切り抜き等は残す）。「補正前」の表示に使う */
+/** 色調・効果の補正値を既定値にしたもの（切り抜き等とモザイクは残す）。「補正前」の表示に使う（隠したものが比較で見えないよう、モザイクは残す） */
 export function withoutTone(e: EditSettings): EditSettings {
-  return { ...defaultEdit(), geometry: e.geometry };
+  return { ...defaultEdit(), geometry: e.geometry, redact: e.redact };
 }
 
 export function isGeometryDefault(g: GeometrySettings): boolean {
@@ -228,11 +254,11 @@ export function isToneDefault(e: EditSettings): boolean {
 
 /** 「補正済み」かどうか（すべて既定値なら未補正） */
 export function isEdited(e: EditSettings): boolean {
-  return !isToneDefault(e) || !isGeometryDefault(e.geometry);
+  return !isToneDefault(e) || !isGeometryDefault(e.geometry) || !isRedactDefault(e.redact);
 }
 
 /** 後から足した項目（既定値のままならハッシュに含めない） */
-const ADDED_COLOR_KEYS = ['monochrome'] as const;
+const ADDED_COLOR_KEYS = ['monochrome', 'rawTemp', 'rawTint'] as const;
 const ADDED_DETAIL_KEYS = ['blur', 'blurRadius'] as const;
 const ADDED_EFFECT_KEYS = [
   'vignetteAmount',
@@ -243,6 +269,9 @@ const ADDED_EFFECT_KEYS = [
   'grainAmount',
   'grainSize',
   'grainRoughness',
+  'softFocus',
+  'softFocusSpread',
+  'softFocusType',
 ] as const;
 
 function dropDefaults<T extends object>(o: T, d: T, keys: readonly (keyof T)[]): Partial<T> {
@@ -260,6 +289,8 @@ export function editHash(e: EditSettings): string {
   const parts: unknown[] = [e.light, dropDefaults(e.color, d.color, ADDED_COLOR_KEYS), dropDefaults(e.effects, d.effects, ADDED_EFFECT_KEYS)];
   if ((Object.keys(d.detail) as (keyof DetailSettings)[]).some((k) => e.detail[k] !== d.detail[k])) parts.push(dropDefaults(e.detail, d.detail, ADDED_DETAIL_KEYS));
   parts.push(e.geometry);
+  // モザイクは後から足した項目なので、無いときは含めない
+  if (!isRedactDefault(e.redact)) parts.push(e.redact);
   const s = JSON.stringify(parts);
   let h = 0x811c9dc5;
   for (let i = 0; i < s.length; i++) {
@@ -289,6 +320,7 @@ export type ItemId =
   | 'texture'
   | 'clarity'
   | 'dehaze'
+  | 'softFocus'
   | 'vignette'
   | 'grain'
   | 'sharpen'
@@ -335,6 +367,7 @@ export const ITEM_GROUPS: ItemGroup[] = [
       { id: 'texture', label: 'テクスチャ' },
       { id: 'clarity', label: '明瞭度' },
       { id: 'dehaze', label: 'かすみの除去' },
+      { id: 'softFocus', label: 'ソフトフォーカス' },
       { id: 'vignette', label: '周辺光量補正' },
       { id: 'grain', label: '粒子' },
     ],
@@ -367,7 +400,7 @@ export const DEFAULT_COPY_ITEMS: ItemId[] = ITEM_GROUPS.filter((g) => g.id !== '
 );
 
 /** 後から増えた項目（初期の保存形式には「保存した時点の項目」が無いため、これで見分ける） */
-const ITEMS_ADDED_AFTER_PHASE1: ItemId[] = ['monochrome', 'vignette', 'grain', 'sharpen', 'noise', 'blur'];
+const ITEMS_ADDED_AFTER_PHASE1: ItemId[] = ['monochrome', 'vignette', 'grain', 'sharpen', 'noise', 'blur', 'softFocus'];
 
 /** 読み込んだ項目の一覧から、知っている項目だけを取り出す */
 export function sanitizeItems(raw: unknown): ItemId[] {
@@ -406,11 +439,12 @@ export function changedItems(e: EditSettings): ItemId[] {
   for (const k of ['exposure', 'contrast', 'highlights', 'shadows', 'whites', 'blacks'] as const) {
     if (e.light[k] !== d.light[k]) out.push(k);
   }
-  if (e.color.temp !== 0 || e.color.tint !== 0 || e.color.wbMode !== 'asShot') out.push('wb');
+  if (e.color.temp !== 0 || e.color.tint !== 0 || e.color.rawTemp !== 0 || e.color.wbMode !== 'asShot') out.push('wb');
   if (e.color.vibrance !== 0) out.push('vibrance');
   if (e.color.saturation !== 0) out.push('saturation');
   if (e.color.monochrome) out.push('monochrome');
   for (const k of ['texture', 'clarity', 'dehaze'] as const) if (e.effects[k] !== 0) out.push(k);
+  if (e.effects.softFocus !== 0) out.push('softFocus');
   if (e.effects.vignetteAmount !== 0) out.push('vignette');
   if (e.effects.grainAmount !== 0) out.push('grain');
   if (e.detail.sharpenAmount !== 0) out.push('sharpen');
@@ -439,11 +473,16 @@ export function applyItems(src: EditSettings, dst: EditSettings, items: Iterable
     out.color.wbMode = src.color.wbMode;
     out.color.temp = src.color.temp;
     out.color.tint = src.color.tint;
+    out.color.rawTemp = src.color.rawTemp;
+    out.color.rawTint = src.color.rawTint;
   }
   if (set.has('vibrance')) out.color.vibrance = src.color.vibrance;
   if (set.has('saturation')) out.color.saturation = src.color.saturation;
   if (set.has('monochrome')) out.color.monochrome = src.color.monochrome;
   for (const k of ['texture', 'clarity', 'dehaze'] as const) if (set.has(k)) out.effects[k] = src.effects[k];
+  if (set.has('softFocus')) {
+    for (const k of ['softFocus', 'softFocusSpread', 'softFocusType'] as const) out.effects[k] = src.effects[k];
+  }
   if (set.has('vignette')) {
     for (const k of ['vignetteAmount', 'vignetteMidpoint', 'vignetteRoundness', 'vignetteFeather', 'vignetteHighlights'] as const) {
       out.effects[k] = src.effects[k];

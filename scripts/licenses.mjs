@@ -24,9 +24,22 @@ const EMBEDDED = {
     { title: 'libyuv（色の変換）', extra: 'libyuv-LICENSE.txt' },
     { title: 'libsharpyuv（libwebp の一部。ライセンスは libwebp と同じ）', file: '../webp/codec/LICENSE.codec.md' },
   ],
+  'libraw-wasm': [
+    { title: 'LibRaw 0.22.1（RAW の展開）— 著作権表示', extra: 'libraw-COPYRIGHT.txt' },
+    { title: 'LibRaw 0.22.1 — GNU Lesser General Public License 2.1（CDDL 1.0 と選べるうち、こちらを適用）', extra: 'libraw-LICENSE.LGPL.txt' },
+    { title: 'LibRaw 0.22.1 — Common Development and Distribution License 1.0', extra: 'libraw-LICENSE.CDDL.txt' },
+    { title: 'Little CMS 2.19.1（色の変換）', extra: 'lcms2-LICENSE.txt' },
+    { title: 'libjpeg（Independent JPEG Group。RAW に埋め込まれた JPEG の展開）', extra: 'libjpeg-LEGAL.txt' },
+    { title: 'zlib（圧縮された RAW の展開）', extra: 'zlib-LICENSE.txt' },
+  ],
 };
 const NOTES = {
   '@jsquash/jpeg': 'This software is based in part on the work of the Independent JPEG Group.',
+  'libraw-wasm': [
+    'This software is based in part on the work of the Independent JPEG Group.',
+    'LibRaw は変更せずに WebAssembly にしたものを、別のファイル（libraw.wasm）として使っています。LibRaw のソース: https://github.com/LibRaw/LibRaw （0.22.1）、WebAssembly にする手順: https://github.com/ybouane/LibRaw-Wasm （v1.6.0）',
+    'LibRaw is used unmodified, compiled to WebAssembly as a separate file (libraw.wasm). Source: https://github.com/LibRaw/LibRaw (0.22.1); build scripts: https://github.com/ybouane/LibRaw-Wasm (v1.6.0).',
+  ].join(String.fromCharCode(10)),
 };
 
 const prodDirs = execSync('npm ls --omit=dev --all --parseable', { cwd: ROOT, encoding: 'utf8' })

@@ -1,4 +1,5 @@
 // アプリ全体で使うデータの形
+import type { RawColor } from '../engine/rawColor';
 import type { EditSettings } from './edit';
 
 /** 撮影情報のうち、表示・並べ替え・書き出しに使うもの */
@@ -54,6 +55,8 @@ export interface Photo {
   width: number;
   height: number;
   exif?: ExifSummary;
+  /** RAW のときの色の情報（撮影時のホワイトバランスの表示・自動ホワイトバランスに使う。展開するまでは無い） */
+  raw?: RawColor;
   flag: Flag;
   rating: number;
   edit: EditSettings;

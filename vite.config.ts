@@ -49,9 +49,9 @@ export default defineConfig({
       },
     }),
   ],
-  // jSquash は WASM を import.meta.url から読むため、事前バンドルの対象外にする
+  // jSquash・LibRaw は WASM（LibRaw は Worker も）を import.meta.url から読むため、事前バンドルの対象外にする
   optimizeDeps: {
-    exclude: ['@jsquash/jpeg', '@jsquash/webp', '@jsquash/avif', '@jsquash/oxipng'],
+    exclude: ['@jsquash/jpeg', '@jsquash/webp', '@jsquash/avif', '@jsquash/oxipng', 'libraw-wasm'],
   },
   worker: { format: 'es' },
   build: { target: 'es2022', chunkSizeWarningLimit: 4096 },

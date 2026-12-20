@@ -49,7 +49,7 @@ useStore.subscribe((s, prev) => {
 export function setView(v: ViewMode) {
   const s = getState();
   if (s.view === 'crop' && v !== 'crop') cropSnapshot = null;
-  if ((v === 'detail' || v === 'edit' || v === 'crop') && !s.activeId) {
+  if ((v === 'detail' || v === 'edit' || v === 'crop' || v === 'redact') && !s.activeId) {
     if (!s.order.length) return;
     setState({ activeId: s.order[0], selection: [s.order[0]] });
   }
@@ -65,6 +65,19 @@ export function toggleCrop() {
   const s = getState();
   if (s.view === 'crop') commitCrop();
   else setView('crop');
+}
+
+/** M キー：モザイク（画像の一部をブラシで塗って隠す）の表示に入る／編集表示へ戻る */
+export function toggleRedact() {
+  const s = getState();
+  if (s.view === 'redact') setView('edit');
+  else setView('redact');
+}
+
+/** モザイクのブラシの大きさを変える（[ ] キー。今の大きさの 1.25 倍・0.8 倍） */
+export function stepRedactBrush(dir: 1 | -1) {
+  const b = getState().redactBrush;
+  setState({ redactBrush: { ...b, size: Math.min(0.5, Math.max(0.005, b.size * (dir > 0 ? 1.25 : 0.8))) } });
 }
 
 export function commitCrop() {
@@ -185,10 +198,10 @@ export function swapCropAspect() {
   }
 }
 
-/** 一覧から外す対象：グリッドでは選択中の写真、詳細・編集表示では表示中の写真（切り抜き中は外さない） */
+/** 一覧から外す対象：グリッドでは選択中の写真、詳細・編集表示では表示中の写真（切り抜き中・モザイク中は外さない） */
 export function removalTargets(): string[] {
   const s = getState();
-  if (s.view === 'crop') return [];
+  if (s.view === 'crop' || s.view === 'redact') return [];
   if (s.view === 'grid' || s.view === 'squareGrid') return s.selection;
   return s.activeId ? [s.activeId] : [];
 }

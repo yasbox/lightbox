@@ -272,6 +272,8 @@ export function resetCropFor(e: EditSettings, w: number, h: number): EditSetting
 /** 編集表示では主写真、グリッドでは選択中の写真 */
 export function targetIds(): string[] {
   const s = getState();
+  // モザイクは写真ごとのものなので、自動同期中でも表示中の写真だけ
+  if (s.view === 'redact') return s.activeId ? [s.activeId] : [];
   if (s.view === 'edit' || s.view === 'crop' || s.view === 'detail') return s.autoSync ? s.selection : s.activeId ? [s.activeId] : [];
   return s.selection;
 }
